@@ -1,0 +1,180 @@
+// Desk starts a temporary, authenticated browser session for a Linux desktop.
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"syscall"
+	"time"
+)
+
+const usage = `desk [--headless] [--local]   Open a desktop or print its active link
+desk status                   Show the session and memory use
+desk stop                     End the session and invalidate the link
+desk remove                   Stop and remove Desk and its downloads`
+
+func main() {
+	syscall.Umask(0077)
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "desk:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if runtime.GOOS != "linux" || wheels[runtime.GOARCH].url == "" {
+		return errors.New("requires Linux x86_64 or ARM64")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(home, ".local/share/desk")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) || info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("%s must be a private directory (0700)", root)
+	}
+	if len(args) > 0 && args[0] == "_run" {
+		if len(args) < 3 {
+			return errors.New(usage)
+		}
+		return serve(root, args[1:])
+	}
+	if len(args) == 1 {
+		switch args[0] {
+		case "-h", "--help", "help":
+			fmt.Println(usage)
+			return nil
+		case "status":
+			if !control(root, "status") {
+				fmt.Println("Desk is stopped.")
+			}
+			return nil
+		case "stop", "remove":
+			control(root, "stop")
+			// Wait for both process groups and all their open sessions to exit.
+			for i := 0; ; i++ {
+				f, err := lock(root)
+				if err == nil {
+					f.Close()
+					break
+				}
+				if i == 120 {
+					return errors.New("still starting or stopping. Retry desk stop")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			fmt.Println("Desk stopped.")
+			if args[0] == "stop" {
+				return nil
+			}
+			return remove(root, home)
+		}
+	}
+	local := false
+	for _, arg := range args {
+		switch arg {
+		case "--local":
+			local = true
+		case "--headless":
+		default:
+			return errors.New(usage)
+		}
+	}
+	if control(root, "link"+fmt.Sprint(local)) {
+		return nil
+	}
+	bin, cf, err := setup(root, local)
+	if err != nil {
+		return err
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(self, append([]string{"_run", bin, cf}, args...)...)
+	cmd.Dir = root
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = cmd.Stdout
+	fmt.Fprintln(os.Stderr, "Starting a private desktop…")
+	if os.Geteuid() == 0 {
+		fmt.Fprintln(os.Stderr, "Warning: this desktop runs as root. Prefer an unprivileged user.")
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	// The session only detaches after startup and closes this pipe when ready.
+	_, err = io.Copy(os.Stdout, out)
+	if err != nil {
+		return err
+	}
+	if !control(root, "ping") {
+		return errors.New("startup failed")
+	}
+	return cmd.Process.Release()
+}
+
+func control(root, action string) bool {
+	conn, err := net.DialTimeout("unix", filepath.Join(root, "control.sock"), time.Second)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	fmt.Fprintln(conn, action)
+	_, err = io.Copy(os.Stdout, conn)
+	return err == nil
+}
+
+func lock(root string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(root, "session.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("another session is active or starting")
+	}
+	return f, nil
+}
+
+func remove(root, home string) error {
+	f, err := lock(root)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	self, _ := os.Executable()
+	installed := filepath.Join(home, ".local/bin/desk")
+	if self == installed {
+		if err := os.Remove(installed); err != nil {
+			return err
+		}
+	}
+	for _, p := range []string{"selkies-" + selVersion, "cloudflared-" + cfVersion, "session.lock", "control.sock"} {
+		if err := os.RemoveAll(filepath.Join(root, p)); err != nil {
+			return err
+		}
+	}
+	os.Remove(root) // Leave any unrelated files alone.
+	fmt.Println("Desk removed.")
+	return nil
+}
+
+func socketClient(path string) *http.Transport {
+	return &http.Transport{DialContext: unixDial(path)}
+}

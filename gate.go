@@ -1,0 +1,116 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strconv"
+)
+
+//go:embed login.html
+var loginHTML []byte
+
+//go:embed fallback.js
+var fallback []byte
+
+func secret() string {
+	b := make([]byte, 24)
+	rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func equal(a, b string) bool {
+	return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// The private Unix socket is the only listener Selkies opens. The tunnel
+// reaches this handler, which checks the session before any upgrade or API.
+func gateway(origin, token string, backend http.RoundTripper) http.Handler {
+	u, _ := url.Parse(origin)
+	secure := u.Scheme == "https"
+	name := "__Host-desk"
+	if !secure {
+		name = "desk_local"
+	}
+	session := secret()
+	proxy := &httputil.ReverseProxy{
+		Transport: backend,
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.Out.URL.Scheme = "http"
+			p.Out.URL.Host = "localhost"
+			p.Out.Host = u.Host
+			p.Out.Header.Del("Cookie")
+			p.Out.Header.Del("Authorization")
+			if p.Out.URL.Path == "/" || p.Out.URL.Path == "/index.html" {
+				p.Out.Header.Set("Accept-Encoding", "identity")
+				p.Out.Header.Del("If-None-Match")
+				p.Out.Header.Del("If-Modified-Since")
+				p.Out.Header.Del("Range")
+			}
+		},
+		ModifyResponse: func(r *http.Response) error {
+			r.Header.Del("Set-Cookie")
+			r.Header.Set("Cache-Control", "private, no-store")
+			if r.StatusCode != 200 || (r.Request.URL.Path != "/" && r.Request.URL.Path != "/index.html") {
+				return nil
+			}
+			defer r.Body.Close()
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				return err
+			}
+			b = bytes.Replace(b, []byte("<head>"), []byte("<head><script src=\"/desk-fallback.js\"></script>"), 1)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			r.ContentLength = int64(len(b))
+			r.Header.Set("Content-Length", strconv.Itoa(len(b)))
+			r.Header.Del("ETag")
+			return nil
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		from := r.Header.Get("Origin")
+		upgrade := r.Header.Get("Upgrade") != ""
+		if r.Host != u.Host || (from != "" && from != origin) || ((upgrade || r.Method != "GET" && r.Method != "HEAD") && from != origin) {
+			http.Error(w, "Forbidden", 403)
+			return
+		}
+		if r.URL.Path == "/desk-login" && r.Method == "POST" {
+			b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 128))
+			if err != nil || !equal(string(b), token) {
+				http.Error(w, "Invalid link", 403)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: name, Value: session, Path: "/", Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		c, err := r.Cookie(name)
+		if err != nil || !equal(c.Value, session) {
+			if r.URL.Path == "/" && r.Method == "GET" && !upgrade {
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+				w.Write(loginHTML)
+				return
+			}
+			http.Error(w, "Private desktop", 401)
+			return
+		}
+		if r.URL.Path == "/desk-fallback.js" {
+			w.Header().Set("Content-Type", "text/javascript")
+			w.Write(fallback)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	})
+}
