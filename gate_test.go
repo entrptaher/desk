@@ -114,3 +114,25 @@ func TestExplicitHeadless(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalCookieNames(t *testing.T) {
+	cookieName := func(origin string) string {
+		t.Helper()
+		key := secret()
+		r := httptest.NewRequest("POST", origin+"/desk-login", strings.NewReader(key))
+		r.Header.Set("Origin", origin)
+		w := httptest.NewRecorder()
+		gateway(origin, key, nil).ServeHTTP(w, r)
+		cookies := w.Result().Cookies()
+		if w.Code != http.StatusNoContent || len(cookies) != 1 {
+			t.Fatalf("login failed for %s", origin)
+		}
+		return cookies[0].Name
+	}
+	if cookieName("http://127.0.0.1:8844") == cookieName("http://127.0.0.1:9123") {
+		t.Fatal("sessions on separate ports would overwrite each other's cookies")
+	}
+	if cookieName("https://example.test") != "__Host-desk" {
+		t.Fatal("HTTPS cookie name changed")
+	}
+}

@@ -36,7 +36,8 @@ func gateway(origin, token string, backend http.RoundTripper) http.Handler {
 	secure := u.Scheme == "https"
 	name := "__Host-desk"
 	if !secure {
-		name = "desk_local"
+		// Cookies for one host share a namespace across ports.
+		name = "desk_local_" + localPort(u)
 	}
 	session := secret()
 	proxy := &httputil.ReverseProxy{

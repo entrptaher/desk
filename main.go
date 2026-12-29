@@ -12,11 +12,15 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const usage = `desk [--headless] [--local]   Open a desktop or print its active link
+const usage = `desk [--headless] [--local [--port N]]
+                              Open a desktop or print its active link
+--local                       Use 127.0.0.1:8844 or a free port if busy
+--port N                      Require local port N (1-65535)
 desk status                   Show the session and memory use
 desk stop                     End the session and invalidate the link
 desk remove                   Stop and remove Desk and its downloads`
@@ -57,12 +61,12 @@ func run(args []string) error {
 			fmt.Println(usage)
 			return nil
 		case "status":
-			if !control(root, "status") {
+			if !control(root, "status", os.Stdout) {
 				fmt.Println("Desk is stopped.")
 			}
 			return nil
 		case "stop", "remove":
-			control(root, "stop")
+			control(root, "stop", os.Stdout)
 			// Wait for both process groups and all their open sessions to exit.
 			for i := 0; ; i++ {
 				f, err := lock(root)
@@ -82,20 +86,15 @@ func run(args []string) error {
 			return remove(root, home)
 		}
 	}
-	local := false
-	for _, arg := range args {
-		switch arg {
-		case "--local":
-			local = true
-		case "--headless":
-		default:
-			return errors.New(usage)
-		}
+	opts, err := parseLaunch(args)
+	if err != nil {
+		return err
 	}
-	if control(root, "link"+fmt.Sprint(local)) {
-		return nil
+	var reply strings.Builder
+	if control(root, "link"+fmt.Sprint(opts.local), &reply) {
+		return opts.printLink(os.Stdout, strings.TrimSpace(reply.String()))
 	}
-	bin, cf, err := setup(root, local)
+	bin, cf, err := setup(root, opts.local)
 	if err != nil {
 		return err
 	}
@@ -110,7 +109,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	cmd.Stderr = cmd.Stdout
+	cmd.Stderr = os.Stderr
 	fmt.Fprintln(os.Stderr, "Starting a private desktop...")
 	if os.Geteuid() == 0 {
 		fmt.Fprintln(os.Stderr, "Warning: this desktop runs as root. Prefer an unprivileged user.")
@@ -135,13 +134,13 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	if !control(root, "ping") {
+	if !control(root, "ping", io.Discard) {
 		return errors.New("startup failed")
 	}
 	return cmd.Process.Release()
 }
 
-func control(root, action string) bool {
+func control(root, action string, out io.Writer) bool {
 	conn, err := net.DialTimeout("unix", filepath.Join(root, "control.sock"), time.Second)
 	if err != nil {
 		return false
@@ -149,7 +148,7 @@ func control(root, action string) bool {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(10 * time.Second))
 	fmt.Fprintln(conn, action)
-	_, err = io.Copy(os.Stdout, conn)
+	_, err = io.Copy(out, conn)
 	return err == nil
 }
 

@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -124,20 +123,19 @@ func serve(root string, args []string) error {
 		return err
 	}
 	defer os.RemoveAll(dir)
-	local := slices.Contains(args, "--local")
-	port := "127.0.0.1:0"
-	if local {
-		port = "127.0.0.1:8844"
+	opts, err := parseLaunch(args[2:])
+	if err != nil {
+		return err
 	}
-	listener, err := net.Listen("tcp", port)
+	listener, err := opts.listen()
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	origin := "http://" + listener.Addr().String()
+	origin := "http://" + strings.TrimSuffix(listener.Addr().String(), ":80")
 	var cf *process
 	var tunnelExit <-chan struct{}
-	if !local {
+	if !opts.local {
 		cf, origin, err = tunnel(ctx, args[1], listener.Addr().String(), dir)
 		if err != nil {
 			return err
@@ -148,7 +146,7 @@ func serve(root string, args []string) error {
 	socket := filepath.Join(dir, "selkies.sock")
 	transport := socketClient(socket)
 	defer transport.CloseIdleConnections()
-	mode, cmd := desktop(args[0], socket, origin, slices.Contains(args, "--headless"))
+	mode, cmd := desktop(args[0], socket, origin, opts.headless)
 	server, err := launch(cmd, nil)
 	if err != nil {
 		return err
@@ -187,6 +185,9 @@ func serve(root string, args []string) error {
 	}
 	defer ctl.Close()
 	link := origin + "/#" + token
+	if opts.local {
+		mode += " | " + listener.Addr().String()
+	}
 	go func() {
 		for {
 			conn, err := ctl.Accept()
@@ -198,7 +199,7 @@ func serve(root string, args []string) error {
 			fmt.Fscanln(conn, &action)
 			switch action {
 			case "linktrue", "linkfalse":
-				if action != "link"+fmt.Sprint(local) {
+				if action != "link"+fmt.Sprint(opts.local) {
 					fmt.Fprintln(conn, "A session is already running in another mode. Run desk stop before switching.")
 				} else {
 					fmt.Fprintln(conn, link)
@@ -212,7 +213,7 @@ func serve(root string, args []string) error {
 			conn.Close()
 		}
 	}()
-	if !local {
+	if !opts.local {
 		if !reachable(ctx, origin) {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -221,7 +222,9 @@ func serve(root string, args []string) error {
 		}
 	}
 	fmt.Println("Anyone with this link can control your desktop. Revoke with ~/.local/bin/desk stop")
-	fmt.Println(link)
+	if err := opts.printLink(os.Stdout, link); err != nil {
+		return err
+	}
 	os.Stdout.Close()
 	os.Stderr.Close()
 	select {
