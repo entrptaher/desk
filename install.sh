@@ -3,16 +3,18 @@
 install_desk() (
     set -eu
     umask 077
-    version=v0.1.1
+    version=v0.1.2
     case "$(uname -s):$(uname -m)" in
         Linux:x86_64|Linux:amd64)
             arch=amd64
-            previous=e90a4ee76b96b57091199a7241d5261344cdde1532959ae0510fe906b0b370e2
-            sha=c8bfafd61b0c48072fd468338f47df1817a5d060fd1a636e40e6b28eb17a1e4e ;;
+            sha_0_1_0=e90a4ee76b96b57091199a7241d5261344cdde1532959ae0510fe906b0b370e2
+            sha_0_1_1=c8bfafd61b0c48072fd468338f47df1817a5d060fd1a636e40e6b28eb17a1e4e
+            sha=a4c2110c769996de055879722b5d9718214e48be14490dce82fb0bf4febb1c19 ;;
         Linux:aarch64|Linux:arm64)
             arch=arm64
-            previous=89934148220526fdbed209de8bb60a5095f46accc4e6f511969ca30a966ace38
-            sha=3fbc15d5600c1f67b8e8f7a0f440837e6368fb57e31c1f98e881c5c02bb4e18e ;;
+            sha_0_1_0=89934148220526fdbed209de8bb60a5095f46accc4e6f511969ca30a966ace38
+            sha_0_1_1=3fbc15d5600c1f67b8e8f7a0f440837e6368fb57e31c1f98e881c5c02bb4e18e
+            sha=dcab49b1d1fa1c22a8bb782bb45b0e337e0d760049554eb4bc92a69d2d46a5b1 ;;
         *) echo 'Desk needs x86-64 or ARM64 Linux with glibc.' >&2; exit 1 ;;
     esac
     dir="${HOME:?Set HOME to your home directory}/.local/bin"
@@ -27,7 +29,7 @@ install_desk() (
         current=$(sha256sum < "$bin")
         current=${current%% *}
         case "$current" in
-            "$sha"|"$previous") ;;
+            "$sha"|"$sha_0_1_0"|"$sha_0_1_1") ;;
             *) echo "A different executable exists at $bin. Left it untouched." >&2; exit 1 ;;
         esac
     fi
@@ -39,7 +41,7 @@ install_desk() (
             "https://github.com/entrptaher/desk/releases/download/$version/desk-linux-$arch" -o "$tmp"
         printf '%s  %s\n' "$sha" "$tmp" | sha256sum -c - >/dev/null
         chmod 700 "$tmp"
-        if [ "$current" = "$previous" ]; then
+        if [ -n "$current" ]; then
             mv -f "$tmp" "$bin"
         else
             ln "$tmp" "$bin"

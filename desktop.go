@@ -50,7 +50,12 @@ func desktop(bin, sock, origin string, headless bool) (string, *exec.Cmd) {
 	args = append(args,
 		"--unix-socket", sock, "--allowed-origins", origin,
 		"--mode", "webrtc", "--enable-dual-mode", "true", "--encoder", "h264enc",
-		"--framerate", "60,15-60", "--video-bitrate", "6000,500-50000",
+		"--ui-layout", "wish,default,edge", // Toolbar first, with the other layouts available.
+		// H.264 8-bit 4:2:0 lets the browser use its hardware decoder when available.
+		"--video-10bit", "false", "--video-fullcolor", "false", "--video-streaming-mode", "false",
+		"--framerate", "60,15-60", "--video-bitrate", "12000,500-50000",
+		"--rate-control-mode", "cbr", "--congestion-control", "true",
+		"--video-paintover-crf", "14,5-50", "--video-lossless-still", "true",
 		"--audio-enabled", "false", "--microphone-enabled", "false", "--webcam-enabled", "false",
 		"--gamepad-enabled", "false", "--enable-sharing", "false", "--command-enabled", "false",
 		"--printing-enabled", "false", "--file-dialogs", "false", "--file-transfers", "none",
