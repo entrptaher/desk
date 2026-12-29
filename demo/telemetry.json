@@ -1,0 +1,763 @@
+{
+  "source": "Chrome WebRTC",
+  "locations": {
+    "host": "New York, US",
+    "viewer": "Strasbourg, FR",
+    "basis": "Egress IP estimates from IPinfo and ipwho.is"
+  },
+  "startUnixSeconds": 1798566720.907435,
+  "recordingFPS": 60,
+  "frameCount": 1260,
+  "samples": [
+    {
+      "timestamp": 1798566720616,
+      "elapsed": 1.0028999999999941,
+      "interval": 1.0028999999999941,
+      "fps": 15.95373417090447,
+      "presented": 16,
+      "dropped": 0,
+      "decodedFps": 15.95373417090447,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": -0.291435,
+      "first": -17
+    },
+    {
+      "timestamp": 1798566721617,
+      "elapsed": 2.003899999999994,
+      "interval": 1.001,
+      "fps": 17.982017982017982,
+      "presented": 18,
+      "dropped": 0,
+      "decodedFps": 17.982017982017982,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 0.709565,
+      "first": 43
+    },
+    {
+      "timestamp": 1798566722617,
+      "elapsed": 3.0031999999999823,
+      "interval": 0.9992999999999883,
+      "fps": 19.013309316521788,
+      "presented": 19,
+      "dropped": 0,
+      "decodedFps": 19.013309316521788,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 1.709565,
+      "first": 103
+    },
+    {
+      "timestamp": 1798566723614,
+      "elapsed": 4.000899999999994,
+      "interval": 0.9977000000000117,
+      "fps": 19.043800741705702,
+      "presented": 19,
+      "dropped": 0,
+      "decodedFps": 19.043800741705702,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 2.706565,
+      "first": 163
+    },
+    {
+      "timestamp": 1798566724616,
+      "elapsed": 5.0025,
+      "interval": 1.0016000000000058,
+      "fps": 38.93769968051095,
+      "presented": 39,
+      "dropped": 0,
+      "decodedFps": 38.93769968051095,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 3.708565,
+      "first": 223
+    },
+    {
+      "timestamp": 1798566725617,
+      "elapsed": 6.003399999999994,
+      "interval": 1.0008999999999941,
+      "fps": 42.96133479868144,
+      "presented": 43,
+      "dropped": 0,
+      "decodedFps": 42.96133479868144,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 4.709565,
+      "first": 283
+    },
+    {
+      "timestamp": 1798566726616,
+      "elapsed": 7.002899999999994,
+      "interval": 0.9995,
+      "fps": 45.02251125562781,
+      "presented": 45,
+      "dropped": 0,
+      "decodedFps": 45.02251125562781,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 5.708565,
+      "first": 343
+    },
+    {
+      "timestamp": 1798566727617,
+      "elapsed": 8.003199999999982,
+      "interval": 1.0002999999999884,
+      "fps": 44.98650404878588,
+      "presented": 45,
+      "dropped": 0,
+      "decodedFps": 44.98650404878588,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 6.709565,
+      "first": 403
+    },
+    {
+      "timestamp": 1798566728615,
+      "elapsed": 9.001799999999989,
+      "interval": 0.9986000000000058,
+      "fps": 46.06449028640069,
+      "presented": 46,
+      "dropped": 0,
+      "decodedFps": 46.06449028640069,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 7.707565,
+      "first": 463
+    },
+    {
+      "timestamp": 1798566729616,
+      "elapsed": 10.002899999999995,
+      "interval": 1.0011000000000059,
+      "fps": 44.950554390170545,
+      "presented": 45,
+      "dropped": 0,
+      "decodedFps": 44.950554390170545,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 8.708565,
+      "first": 523
+    },
+    {
+      "timestamp": 1798566730616,
+      "elapsed": 11.002599999999976,
+      "interval": 0.9996999999999825,
+      "fps": 42.01260378113508,
+      "presented": 42,
+      "dropped": 0,
+      "decodedFps": 42.01260378113508,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 9.708565,
+      "first": 583
+    },
+    {
+      "timestamp": 1798566731615,
+      "elapsed": 12.001299999999988,
+      "interval": 0.9987000000000117,
+      "fps": 43.05597276459347,
+      "presented": 43,
+      "dropped": 0,
+      "decodedFps": 43.05597276459347,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 10.707565,
+      "first": 643
+    },
+    {
+      "timestamp": 1798566732615,
+      "elapsed": 13.002,
+      "interval": 1.0007000000000117,
+      "fps": 45.9678225242325,
+      "presented": 46,
+      "dropped": 0,
+      "decodedFps": 45.9678225242325,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 11.707565,
+      "first": 703
+    },
+    {
+      "timestamp": 1798566733615,
+      "elapsed": 14.001899999999994,
+      "interval": 0.9998999999999941,
+      "fps": 45.00450045004527,
+      "presented": 45,
+      "dropped": 0,
+      "decodedFps": 45.00450045004527,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 12.707565,
+      "first": 763
+    },
+    {
+      "timestamp": 1798566734617,
+      "elapsed": 15.003199999999982,
+      "interval": 1.0012999999999883,
+      "fps": 39.94806751223456,
+      "presented": 40,
+      "dropped": 0,
+      "decodedFps": 39.94806751223456,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 13.709565,
+      "first": 823
+    },
+    {
+      "timestamp": 1798566735616,
+      "elapsed": 16.002399999999994,
+      "interval": 0.9992000000000116,
+      "fps": 42.03362690152073,
+      "presented": 42,
+      "dropped": 0,
+      "decodedFps": 42.03362690152073,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 14.708565,
+      "first": 883
+    },
+    {
+      "timestamp": 1798566736616,
+      "elapsed": 17.002299999999988,
+      "interval": 0.9998999999999941,
+      "fps": 41.00410041004125,
+      "presented": 41,
+      "dropped": 4,
+      "decodedFps": 45.00450045004527,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 15.708565,
+      "first": 943
+    },
+    {
+      "timestamp": 1798566737616,
+      "elapsed": 18.002399999999994,
+      "interval": 1.0001000000000058,
+      "fps": 45.99540045995374,
+      "presented": 46,
+      "dropped": 0,
+      "decodedFps": 45.99540045995374,
+      "rttMs": 90,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 16.708565,
+      "first": 1003
+    },
+    {
+      "timestamp": 1798566738616,
+      "elapsed": 19.002899999999993,
+      "interval": 1.0005,
+      "fps": 42.97851074462769,
+      "presented": 43,
+      "dropped": 0,
+      "decodedFps": 42.97851074462769,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 17.708565,
+      "first": 1063
+    },
+    {
+      "timestamp": 1798566739616,
+      "elapsed": 20.003199999999982,
+      "interval": 1.0002999999999884,
+      "fps": 41.98740377886683,
+      "presented": 42,
+      "dropped": 0,
+      "decodedFps": 41.98740377886683,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 18.708565,
+      "first": 1123
+    },
+    {
+      "timestamp": 1798566740616,
+      "elapsed": 21.002399999999994,
+      "interval": 0.9992000000000116,
+      "fps": 44.035228182545524,
+      "presented": 44,
+      "dropped": 0,
+      "decodedFps": 44.035228182545524,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 19.708565,
+      "first": 1183
+    },
+    {
+      "timestamp": 1798566741616,
+      "elapsed": 22.002599999999976,
+      "interval": 1.0001999999999824,
+      "fps": 42.99140171965682,
+      "presented": 43,
+      "dropped": 0,
+      "decodedFps": 42.99140171965682,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 20.708565,
+      "first": 1243
+    },
+    {
+      "timestamp": 1798566742617,
+      "elapsed": 23.003199999999982,
+      "interval": 1.000600000000006,
+      "fps": 43.97361583050144,
+      "presented": 44,
+      "dropped": 0,
+      "decodedFps": 43.97361583050144,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 21.709565,
+      "first": 1303
+    },
+    {
+      "timestamp": 1798566743616,
+      "elapsed": 24.002599999999976,
+      "interval": 0.9993999999999942,
+      "fps": 41.024614768861554,
+      "presented": 41,
+      "dropped": 0,
+      "decodedFps": 41.024614768861554,
+      "rttMs": 91,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 22.708565,
+      "first": 1363
+    },
+    {
+      "timestamp": 1798566744616,
+      "elapsed": 25.002899999999993,
+      "interval": 1.0003000000000175,
+      "fps": 43.986803958811585,
+      "presented": 44,
+      "dropped": 0,
+      "decodedFps": 43.986803958811585,
+      "rttMs": 94,
+      "route": "direct",
+      "protocol": "udp",
+      "source": [
+        1920,
+        1080
+      ],
+      "bounds": [
+        0,
+        0,
+        1920,
+        1080
+      ],
+      "width": 1920,
+      "height": 1080,
+      "dpr": 1,
+      "zoom": 1,
+      "visible": true,
+      "ready": 4,
+      "t": 23.708565,
+      "first": 1423
+    }
+  ]
+}
