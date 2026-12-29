@@ -8,7 +8,7 @@ curl -fsSL https://raw.githubusercontent.com/entrptaher/desk/main/install.sh | s
 
 Open the printed link. **Anyone with the full link can control the desktop.** Run `~/.local/bin/desk stop` to revoke it.
 
-[![A Linux desktop and terminal in a browser with Desk](assets/demo.svg)](assets/demo.svg)
+[![Run one command on Linux, open the private link, and browse files in the remote desktop](assets/demo.svg)](assets/demo.svg)
 
 ```mermaid
 flowchart LR
