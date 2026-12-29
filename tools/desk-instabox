@@ -1,0 +1,80 @@
+#!/bin/bash
+# Instabox + jq on the Mac, Python 3 on the Linux machine.
+set -euo pipefail
+umask 077
+die() { echo "desk-instabox: $*" >&2; exit 1; }
+stop=false
+if [[ ${1:-} == stop ]]; then stop=true; shift; fi
+[[ $# -ge 1 && $# -le 2 && $1 != -* ]] || die "usage: $0 [stop] SANDBOX [PORT]"
+requested=${2:-0}
+if [[ $# == 2 ]]; then
+  [[ $requested =~ ^[1-9][0-9]{0,4}$ && $requested -le 65535 ]] || die 'invalid port'
+fi
+box=$(instabox get "$1" --json | jq -er '.id | select(test("^m_[A-Za-z0-9_-]+$"))')
+state="${XDG_STATE_HOME:-$HOME/.local/state}/desk-instabox/$box"
+ports() { instabox port ls "$box" --json | jq -ce '.ports | arrays'; }
+unpublish() {
+  local saved
+  saved=$(cat "$state") || return 1
+  ports | jq -e --argjson s "$saved" 'any(.[]; .id==$s.id and .port==$s.port and .name=="Desk" and .url==$s.url and .access=="public")' >/dev/null ||
+    { echo 'Published port changed. Left it untouched.' >&2; return 1; }
+  instabox port unpublish "$box" "$port" >/dev/null || return 1
+  rm -f "$state"
+}
+if $stop; then
+  [[ -f $state ]] || die 'no publication by this helper for this sandbox'
+  port=$(jq -er '.port' "$state")
+  url=$(jq -er '.url' "$state")
+  [[ $requested == 0 || $requested == "$port" ]] || die 'port differs from the saved publication'
+  unpublish
+  instabox exec "$box" -- sh -c '
+    bin=$HOME/.local/bin/desk
+    if [ -x "$bin" ] && "$bin" status | grep -Fq " | $1 -> 127.0.0.1:$2 | "; then "$bin" stop; fi
+  ' sh "$url" "$port"
+  exit
+fi
+
+bundle=$(dirname "$0")/Desk-private.sh
+[[ -s $bundle ]] || die 'place Desk-private.sh beside this script'
+mkdir -p "$(dirname "$state")"
+[[ ! -e $state ]] || die "already managed; run $0 stop $1 first"
+used=$(ports | jq -c 'map(.port)')
+# Reserve the socket until the installer has arrived. The guard never listens.
+guard=$(instabox exec "$box" -- python3 -c '
+import json,os,socket,sys,tempfile,time
+if os.path.exists(os.path.expanduser("~/.local/share/desk/control.sock")):
+    sys.exit("Desk is already active; no port published")
+used=json.loads(sys.argv[1])
+for _ in range(64):
+    s=socket.socket()
+    s.bind(("127.0.0.1",int(sys.argv[2])))
+    port=s.getsockname()[1]
+    if port not in used: break
+    if sys.argv[2]!="0": sys.exit("port is already published")
+    s.close()
+else: sys.exit("no free port")
+path=tempfile.mkdtemp(prefix="desk-hold-",dir="/tmp")
+if os.fork()==0:
+    os.setsid()
+    for fd in range(3): os.dup2(os.open(os.devnull,os.O_RDWR),fd)
+    for _ in range(3000):
+        if not os.path.isdir(path): break
+        time.sleep(.1)
+    else: os.rmdir(path)
+    os._exit(0)
+print(port,path)
+' "$used" "$requested")
+read -r port hold <<<"$guard"
+[[ $port =~ ^[1-9][0-9]{0,4}$ && $hold =~ ^/tmp/desk-hold-[a-zA-Z0-9_-]+$ ]] || die 'unexpected socket reservation'
+ports | jq -e --argjson p "$port" 'all(.[]; .port!=$p)' >/dev/null || die 'port was published during setup'
+publication=$(instabox port publish "$box" "$port" --public --name Desk --json |
+ jq -ce --argjson p "$port" 'select(.port==$p and .name=="Desk" and .access=="public" and (.id|startswith("pv-")) and (.url|test("^https://[a-zA-Z0-9.-]+/?$"))) | {id,port,url}')
+printf '%s\n' "$publication" > "$state"
+trap 'unpublish || echo "Check port $port on $box" >&2' EXIT
+url=$(jq -er '.url|rtrimstr("/")' "$state")
+instabox exec "$box" --timeout 240 --stdin -- sh -c '
+  rmdir "$1" || exit 1
+  sleep .2
+  exec sh -s -- --public-url "$2" --port "$3"
+' sh "$hold" "$url" "$port" < "$bundle"
+trap - EXIT

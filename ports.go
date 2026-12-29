@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -14,8 +15,30 @@ import (
 const defaultLocalPort = 8844
 
 type launchOptions struct {
-	local, headless bool
-	port            int // Zero means the user did not specify a port.
+	local, headless, localhostRun bool
+	publicURL                     string
+	port                          int // Zero means the user did not specify a port.
+}
+
+// A published port must have a browser origin, not a path or a login URL.
+var publishedOrigin = regexp.MustCompile(`^https://((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)(?::([0-9]{1,5}))?/?$`)
+
+func parsePublicURL(value string) (string, error) {
+	parts := publishedOrigin.FindStringSubmatch(strings.ToLower(value))
+	if parts == nil || len(parts[1]) > 253 || strings.HasSuffix(parts[1], ".localhost") {
+		return "", errors.New("--public-url requires a bare HTTPS origin such as https://desk.example.com")
+	}
+	origin := "https://" + parts[1]
+	if parts[2] != "" {
+		n, err := strconv.ParseUint(parts[2], 10, 16)
+		if err != nil || n == 0 {
+			return "", errors.New("invalid HTTPS port in --public-url")
+		}
+		if n != 443 {
+			origin += ":" + strconv.Itoa(int(n))
+		}
+	}
+	return origin, nil
 }
 
 func parseLaunch(args []string) (launchOptions, error) {
@@ -23,6 +46,21 @@ func parseLaunch(args []string) (launchOptions, error) {
 	for i := 0; i < len(args); i++ {
 		name, value, inline := strings.Cut(args[i], "=")
 		switch {
+		case name == "--public-url":
+			if opts.publicURL != "" {
+				return opts, errors.New("specify --public-url only once")
+			}
+			if !inline && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			origin, err := parsePublicURL(value)
+			if err != nil {
+				return opts, err
+			}
+			opts.publicURL = origin
+		case args[i] == "--localhost-run":
+			opts.localhostRun = true
 		case args[i] == "--local":
 			opts.local = true
 		case args[i] == "--headless":
@@ -44,10 +82,33 @@ func parseLaunch(args []string) (launchOptions, error) {
 			return opts, errors.New(usage)
 		}
 	}
+	if opts.publicURL != "" {
+		if opts.local || opts.localhostRun {
+			return opts, errors.New("--public-url cannot be combined with --local or --localhost-run")
+		}
+		// The provider has already published a specific port. Never select a different one.
+		if opts.port == 0 {
+			opts.port = defaultLocalPort
+		}
+		return opts, nil
+	}
+	if opts.localhostRun && (opts.local || opts.port != 0) {
+		return opts, errors.New("--localhost-run cannot be combined with --local or --port")
+	}
 	if opts.port != 0 && !opts.local {
-		return opts, errors.New("--port requires --local")
+		return opts, errors.New("--port requires --local or --public-url")
 	}
 	return opts, nil
+}
+
+func (opts launchOptions) linkAction() string {
+	if opts.publicURL != "" {
+		return "linkpublic:" + strconv.Itoa(opts.port) + ":" + opts.publicURL
+	}
+	if opts.localhostRun {
+		return "linkrun"
+	}
+	return "link" + fmt.Sprint(opts.local)
 }
 
 func (opts launchOptions) listen() (net.Listener, error) {
@@ -77,8 +138,9 @@ func localPort(u *url.URL) string {
 // Older sessions also return the complete link over the private control socket.
 func (opts launchOptions) printLink(out io.Writer, link string) error {
 	u, err := url.Parse(link)
-	if err != nil || u.Host == "" || u.Fragment == "" ||
-		(opts.local && (u.Scheme != "http" || u.Hostname() != "127.0.0.1")) || (!opts.local && u.Scheme != "https") {
+	if err != nil || u.Host == "" || u.Fragment == "" || u.User != nil ||
+		(opts.publicURL != "" && !strings.HasPrefix(link, opts.publicURL+"/#")) ||
+		(opts.local && (u.Scheme != "http" || u.Hostname() != "127.0.0.1")) || (!opts.local && opts.publicURL == "" && (u.Scheme != "https" || runHost.MatchString(u.Host) != opts.localhostRun)) {
 		return errors.New("a session is already running in another mode. Run desk stop before switching")
 	}
 	if opts.local {

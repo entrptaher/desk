@@ -17,9 +17,11 @@ import (
 	"time"
 )
 
-const usage = `desk [--headless] [--local [--port N]]
+const usage = `desk [--headless] [--local [--port N] | --localhost-run | --public-url URL [--port N]]
                               Open a desktop or print its active link
 --local                       Use 127.0.0.1:8844 or a free port if busy
+--localhost-run               Use the localhost.run SSH tunnel instead of Cloudflare
+--public-url URL              Use an existing HTTPS route to 127.0.0.1:8844 or --port N
 --port N                      Require local port N (1-65535)
 desk status                   Show the session and memory use
 desk stop                     End the session and invalidate the link
@@ -91,10 +93,14 @@ func run(args []string) error {
 		return err
 	}
 	var reply strings.Builder
-	if control(root, "link"+fmt.Sprint(opts.local), &reply) {
-		return opts.printLink(os.Stdout, strings.TrimSpace(reply.String()))
+	if control(root, opts.linkAction(), &reply) {
+		link := strings.TrimSpace(reply.String())
+		if link == starting {
+			return errors.New(starting)
+		}
+		return opts.printLink(os.Stdout, link)
 	}
-	bin, cf, err := setup(root, opts.local)
+	bin, cf, err := setup(root, opts.local || opts.localhostRun || opts.publicURL != "")
 	if err != nil {
 		return err
 	}

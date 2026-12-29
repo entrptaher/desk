@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strconv"
 )
 
@@ -27,6 +28,26 @@ func secret() string {
 
 func equal(a, b string) bool {
 	return b != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
+// Selkies 2.3.2 starts its UI timeout before the core module has loaded.
+// Fetch main in parallel, but execute it after the inline initialization
+// flag and the deferred core script. Leave unfamiliar HTML untouched.
+var mainModule = regexp.MustCompile(`<script type="module" crossorigin src="(\./assets/main-[a-zA-Z0-9_-]+\.js)"></script>`)
+
+func orderBootstrap(html []byte) []byte {
+	core := []byte(`<script type="module" src="selkies-core.js"></script>`)
+	i := bytes.Index(html, core)
+	if i < 0 {
+		return html
+	}
+	main := mainModule.FindSubmatch(html[:i])
+	if main == nil {
+		return html
+	}
+	preload := []byte(`<link rel="modulepreload" crossorigin href="` + string(main[1]) + `">`)
+	html = bytes.Replace(html, core, append(core, main[0]...), 1)
+	return bytes.Replace(html, main[0], preload, 1)
 }
 
 // The private Unix socket is the only listener Selkies opens. The tunnel
@@ -66,7 +87,7 @@ func gateway(origin, token string, backend http.RoundTripper) http.Handler {
 			if err != nil {
 				return err
 			}
-			b = bytes.Replace(b, []byte("<head>"), []byte("<head><script src=\"/desk-fallback.js\"></script>"), 1)
+			b = bytes.Replace(orderBootstrap(b), []byte("<head>"), []byte("<head><script src=\"/desk-fallback.js\"></script>"), 1)
 			r.Body = io.NopCloser(bytes.NewReader(b))
 			r.ContentLength = int64(len(b))
 			r.Header.Set("Content-Length", strconv.Itoa(len(b)))

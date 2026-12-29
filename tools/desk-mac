@@ -1,0 +1,57 @@
+#!/bin/bash
+# Run on your Mac. Keep Desk-private.sh beside this file.
+set -eu
+umask 077
+if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then
+    echo "Usage: DESK_PORT=9191 $0 [ssh options] user@host" >&2
+    exit 2
+fi
+port=${DESK_PORT-9191}
+if ! [[ $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+    echo 'DESK_PORT must be an integer from 1 to 65535.' >&2
+    exit 2
+fi
+installer=$(dirname "$0")/Desk-private.sh
+[[ -s $installer ]] || { echo "Missing $installer" >&2; exit 1; }
+
+# Each invocation owns a control socket. Ignore unrelated forwards in SSH config.
+dir=$(mktemp -d /tmp/desk-mac.XXXXXXXX)
+sock=$dir/master
+host=${!#}
+mux() {
+    # Refuse any new connection if the private master goes away.
+    ssh -F /dev/null -S "$sock" -o ProxyCommand=false "$@"
+}
+cleanup() {
+    if [[ -S $sock ]]; then mux -O exit "$host" >/dev/null 2>&1 || :; fi
+    rm -f "$sock"
+    rmdir "$dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+ssh -S "$sock" -M -fN -o ControlPersist=no -o ClearAllForwardings=yes \
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$@"
+if ! mux -o ExitOnForwardFailure=yes -O forward -L "127.0.0.1:$port:127.0.0.1:$port" "$host"; then
+    echo "Cannot forward port $port on this Mac. Try another DESK_PORT." >&2
+    exit 1
+fi
+if ! output=$(mux -T "$host" "sh -s -- --local --port $port" < "$installer"); then
+    echo "Check Desk on Linux. If port $port is busy, choose another DESK_PORT." >&2
+    exit 1
+fi
+link=${output##*$'\n'}
+unset output
+if [[ ! $link =~ ^http://127\.0\.0\.1:$port/#[[:alnum:]_-]+$ ]]; then
+    echo 'Desk did not return a private link for this port.' >&2
+    exit 1
+fi
+printf 'Open this private link on this Mac. SSH forwards 127.0.0.1:%s to the Linux desktop.\n' "$port" >&2
+printf '%s\n' "$link"
+unset link
+printf 'Keep this terminal open. Ctrl+C closes only this forward.\nTo stop Desk on Linux, run ssh' >&2
+printf ' %q' "$@" >&2
+printf " '~/.local/bin/desk stop'\n" >&2
+while mux -O check "$host" >/dev/null 2>&1; do sleep 3; done
+echo 'The SSH connection closed.' >&2
+exit 1
