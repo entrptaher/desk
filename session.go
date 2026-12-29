@@ -204,9 +204,9 @@ func serve(root string, args []string) error {
 					fmt.Fprintln(conn, link)
 				}
 			case "status":
-				fmt.Fprintf(conn, "Desk is running · %s · %s · %d MiB RSS\n", mode, time.Since(started).Round(time.Second), memory(os.Getpid(), server, cf))
+				fmt.Fprintf(conn, "Desk is running | %s | %s | %d MiB RSS\n", mode, time.Since(started).Round(time.Second), memory(os.Getpid(), server, cf))
 			case "stop":
-				fmt.Fprintln(conn, "Stopping Desk…")
+				fmt.Fprintln(conn, "Stopping Desk...")
 				cancel()
 			}
 			conn.Close()
@@ -238,10 +238,15 @@ func serve(root string, args []string) error {
 
 // Wait for Quick Tunnel DNS propagation. The probe never sends the access key.
 func reachable(parent context.Context, origin string) bool {
-	ctx, cancel := context.WithTimeout(parent, 50*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 120*time.Second)
 	defer cancel()
 	client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	nextNotice := time.Now().Add(8 * time.Second)
 	for {
+		if time.Now().After(nextNotice) {
+			fmt.Fprintln(os.Stderr, "Waiting for the new HTTPS address to resolve...")
+			nextNotice = time.Now().Add(25 * time.Second)
+		}
 		select {
 		case <-ctx.Done():
 			return false

@@ -125,7 +125,7 @@ func setup(root string, local bool) (string, string, error) {
 	}
 	defer os.RemoveAll(stage)
 	if _, err := os.Stat(bin); os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, "Downloading Selkies…")
+		fmt.Fprintln(os.Stderr, "Downloading Selkies...")
 		whl := filepath.Join(stage, "selkies.whl")
 		if err := download(wheels[runtime.GOARCH], whl); err != nil {
 			return "", "", err
@@ -139,7 +139,7 @@ func setup(root string, local bool) (string, string, error) {
 		}
 	}
 	if _, err := os.Stat(cf); !local && os.IsNotExist(err) {
-		fmt.Fprintln(os.Stderr, "Downloading cloudflared…")
+		fmt.Fprintln(os.Stderr, "Downloading cloudflared...")
 		a := asset{"https://github.com/cloudflare/cloudflared/releases/download/" + cfVersion + "/cloudflared-linux-" + runtime.GOARCH, tunnelHashes[runtime.GOARCH]}
 		tmp := filepath.Join(stage, "cloudflared")
 		if err := download(a, tmp); err != nil {

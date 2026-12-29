@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -110,7 +111,7 @@ func run(args []string) error {
 		return err
 	}
 	cmd.Stderr = cmd.Stdout
-	fmt.Fprintln(os.Stderr, "Starting a private desktop…")
+	fmt.Fprintln(os.Stderr, "Starting a private desktop...")
 	if os.Geteuid() == 0 {
 		fmt.Fprintln(os.Stderr, "Warning: this desktop runs as root. Prefer an unprivileged user.")
 	}
@@ -118,7 +119,19 @@ func run(args []string) error {
 		return err
 	}
 	// The session only detaches after startup and closes this pipe when ready.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	finished := make(chan struct{})
+	go func() {
+		select {
+		case <-signals:
+			cmd.Process.Signal(syscall.SIGTERM)
+		case <-finished:
+		}
+	}()
 	_, err = io.Copy(os.Stdout, out)
+	signal.Stop(signals)
+	close(finished)
 	if err != nil {
 		return err
 	}
