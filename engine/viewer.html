@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Desk</title>
+<style>
+  * {box-sizing:border-box}
+  [hidden] {display:none!important}
+  body {margin:0;background:#101519;color:#f4f6fa;font:15px/1.4 system-ui;overflow:hidden}
+  main,video,canvas {position:fixed;inset:0;width:100%;height:100%;object-fit:contain}
+  main {touch-action:none;user-select:none;outline:none}
+  #message {position:fixed;inset:0;display:grid;place-content:center;text-align:center;pointer-events:none;padding:16px}
+  #message strong {font-size:22px}
+  #notice {color:#becbd0;max-width:32em;overflow-wrap:anywhere}
+  nav {position:fixed;top:6px;left:50%;transform:translateX(-50%);border-radius:12px;background:#182228f5;
+       box-shadow:0 1px 5px #0005;padding:5px;display:flex;align-items:center;gap:5px;max-width:98vw}
+  #tools {display:flex;align-items:center;gap:5px;flex-wrap:wrap;justify-content:center}
+  #mode {font-size:13px;padding:0 8px;white-space:nowrap;color:#73eacf}
+  button {font:inherit;font-size:14px;color:inherit;background:#354049;border:0;border-radius:7px;padding:6px 10px;cursor:pointer}
+  button:hover {background:#4e5d69}
+  button:focus-visible {outline:2px solid #73eacf}
+  nav.compact:not(:hover):not(:focus-within) {opacity:0.42}
+  nav.compact {padding:0;top:0}
+  nav.compact button {padding:0 12px;height:18px;border-radius:0 0 8px 8px}
+</style>
+<main id="desktop" tabindex="0" aria-label="Remote desktop">
+  <video id="stream" autoplay muted playsinline hidden></video>
+  <canvas id="screen" hidden></canvas>
+</main>
+<div id="message" role="status"><strong>Desk</strong><span id="notice">Connecting…</span></div>
+<nav aria-label="Desktop controls">
+  <div id="tools">
+    <span id="mode">Desk</span>
+    <button id="fullscreen" type="button">Full screen</button>
+    <button id="retry" type="button">Reconnect</button>
+  </div>
+  <button id="toggle" type="button" aria-label="Hide toolbar" aria-expanded="true" aria-controls="tools">⌃</button>
+</nav>
+<script>
+(() => {
+  "use strict";
+  const token = location.hash.slice(1);
+  const forceWS = new URLSearchParams(location.search).get('mode') === 'ws';
+  if (location.hash) history.replaceState(null, '', location.pathname + (forceWS ? '?mode=ws' : ''));
+  const el = id => document.getElementById(id);
+  const video = el('stream'), canvas = el('screen'), desktop = el('desktop');
+  const tools = el('tools'), toggle = el('toggle'), nav = document.querySelector('nav');
+  let session, hideTimer;
+
+  function toolbar(visible) {
+    clearTimeout(hideTimer);
+    tools.hidden = !visible;
+    nav.classList.toggle('compact', !visible);
+    toggle.setAttribute('aria-expanded', String(visible));
+    toggle.setAttribute('aria-label', visible ? 'Hide toolbar' : 'Show toolbar');
+    toggle.textContent = visible ? '⌃' : '⌄';
+  }
+  toggle.onclick = () => { toolbar(tools.hidden); if (tools.hidden) desktop.focus(); };
+  const fullscreen = el('fullscreen');
+  fullscreen.hidden = !document.fullscreenEnabled;
+  fullscreen.onclick = async () => {
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await document.documentElement.requestFullscreen();
+      desktop.focus();
+    } catch { fullscreen.textContent = 'Try again'; }
+  };
+  document.addEventListener('fullscreenchange', () => {
+    fullscreen.textContent = document.fullscreenElement ? 'Exit full screen' : 'Full screen';
+  });
+
+  function status(text, mode) {
+    el('notice').textContent = text;
+    el('message').hidden = !text;
+    el('mode').textContent = mode;
+  }
+  function connected(s) {
+    if (session !== s || s.live || (s.rtc && s.channel?.readyState !== 'open') || !s.picture) return;
+    s.live = true;
+    clearTimeout(s.timeout);
+    window.__deskMode = s.rtc ? 'webrtc' : 'websockets';
+    status('', s.rtc ? 'WebRTC' : 'WebSocket');
+    desktop.focus();
+    hideTimer = setTimeout(() => {
+      if (!nav.matches(':hover,:focus-within')) toolbar(false);
+    }, 2500);
+  }
+  function input(event) {
+    const s = session;
+    if (!s?.live) return;
+    const link = s.rtc ? s.channel : s.socket;
+    if (s.rtc ? link.readyState !== 'open' : link.readyState !== WebSocket.OPEN) return;
+    if (event.type === 'move' && link.bufferedAmount > 16384) return;
+    link.send(JSON.stringify(event));
+  }
+  function release() { input({type:'release'}); }
+  function stop() {
+    const s = session;
+    if (!s) return;
+    release();
+    session = null;
+    window.__deskMode = null;
+    clearTimeout(s.timeout);
+    clearTimeout(s.disconnect);
+    clearTimeout(hideTimer);
+    s.channel?.close();
+    s.peer?.close();
+    if (s.decoder && s.decoder.state !== 'closed') s.decoder.close();
+    video.onloadeddata = null;
+    video.srcObject = null;
+    video.hidden = canvas.hidden = true;
+    s.socket.close();
+  }
+  function failed(s, reason, fallback = false) {
+    if (s !== session) return;
+    const socket = s.socket;
+    stop();
+    toolbar(true);
+    if (!fallback || !s.rtc) {
+      status(reason, 'Disconnected');
+      return;
+    }
+    status('Switching to WebSocket…', 'Connecting');
+    // The server grants exactly one session. Wait for the previous WS to close.
+    const resume = () => {
+      clearTimeout(limit);
+      setTimeout(() => { if (!session) connect(false); }, 300);
+    };
+    const limit = setTimeout(() => {
+      socket.removeEventListener('close', resume);
+      resume();
+    }, 1200);
+    if (socket.readyState === WebSocket.CLOSED) resume();
+    else socket.addEventListener('close', resume, {once:true});
+  }
+  function requestKeyframe(s) {
+    if (s !== session || s.socket.readyState !== WebSocket.OPEN) return;
+    const now = performance.now();
+    if (s.requestAt !== undefined && now - s.requestAt < 250) return;
+    s.requestAt = now;
+    s.socket.send('{"keyframe":true}');
+  }
+
+  async function offer(s) {
+    const peer = s.peer = new RTCPeerConnection({
+      iceServers:[{urls:'stun:stun.l.google.com:19302'}]
+    });
+    const channel = s.channel = peer.createDataChannel('input', {ordered:true});
+    channel.onopen = () => connected(s);
+    channel.onclose = () => failed(s, 'Input channel closed.', true);
+    peer.onconnectionstatechange = () => {
+      clearTimeout(s.disconnect);
+      if (peer.connectionState === 'failed') failed(s, 'WebRTC connection failed.', true);
+      else if (peer.connectionState === 'disconnected') {
+        s.disconnect = setTimeout(() => failed(s, 'Connection interrupted.', true), 3000);
+      }
+    };
+    const transceiver = peer.addTransceiver('video', {direction:'recvonly'});
+    const h264 = RTCRtpReceiver.getCapabilities?.('video')?.codecs.filter(c => c.mimeType.toLowerCase() === 'video/h264');
+    if (h264?.length) transceiver.setCodecPreferences?.(h264);
+    peer.ontrack = e => {
+      if (session !== s || e.track.kind !== 'video') return;
+      try {
+        if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+        else if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+      } catch {}
+      video.hidden = false;
+      video.onloadeddata = () => { s.picture = true; connected(s); };
+      video.srcObject = new MediaStream([e.track]);
+      video.play().catch(() => failed(s, 'Video playback failed.', true));
+    };
+    await peer.setLocalDescription(await peer.createOffer());
+    if (peer.iceGatheringState !== 'complete') {
+      await new Promise(done => {
+        const limit = setTimeout(done, 2500);
+        peer.onicegatheringstatechange = () => {
+          if (peer.iceGatheringState === 'complete') { clearTimeout(limit); done(); }
+        };
+      });
+    }
+    if (session === s) s.socket.send(JSON.stringify({offer:peer.localDescription}));
+  }
+
+  // Find the SPS (for the codec identifier) and first video slice. Annex B
+  // start codes can be three or four bytes, and an access unit can include SEI.
+  function accessUnit(bytes) {
+    let codec;
+    for (let i = 2; i + 1 < bytes.length; i++) {
+      if (bytes[i] !== 1 || bytes[i-1] || bytes[i-2]) continue;
+      const kind = bytes[i+1] & 31;
+      if (kind === 7 && i + 4 < bytes.length) {
+        codec = 'avc1.' + Array.from(bytes.subarray(i+2, i+5), b => b.toString(16).padStart(2, '0')).join('');
+      }
+      if (kind === 1 || kind === 5) return {codec, key:kind === 5};
+    }
+  }
+  function decode(s, data) {
+    const unit = accessUnit(new Uint8Array(data));
+    if (!unit) return;
+    if (!s.decoder) {
+      if (!unit.key || !unit.codec) { requestKeyframe(s); return; }
+      const ctx = canvas.getContext('2d', {alpha:false, desynchronized:true});
+      s.decoder = new VideoDecoder({
+        output(frame) {
+          try {
+            if (s !== session) return;
+            if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+              canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
+            }
+            ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            canvas.hidden = false;
+            s.picture = true;
+            connected(s);
+          } finally { frame.close(); }
+        },
+        error() { failed(s, 'This browser cannot decode the H.264 stream.'); }
+      });
+      s.decoder.configure({codec:unit.codec, optimizeForLatency:true, hardwareAcceleration:'no-preference'});
+    }
+    if (s.decoder.decodeQueueSize > 4) {
+      s.decoder.close();
+      s.decoder = null;
+      requestKeyframe(s);
+      return;
+    }
+    s.decoder.decode(new EncodedVideoChunk({
+      type:unit.key ? 'key' : 'delta', data, timestamp:Math.round(performance.now()*1000)
+    }));
+  }
+
+  function connect(rtc) {
+    if (!/^[A-Za-z0-9_-]{32}$/.test(token)) {
+      status('Open the full private link printed by Desk.', 'Private desktop');
+      el('retry').disabled = true;
+      return;
+    }
+    if (!rtc && !window.VideoDecoder) {
+      status('WebSocket video requires WebCodecs on HTTPS or localhost.', 'Unavailable');
+      return;
+    }
+    status('Connecting…', rtc ? 'WebRTC' : 'WebSocket');
+    const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    const s = session = {socket, rtc};
+    socket.binaryType = 'arraybuffer';
+    s.timeout = setTimeout(() => failed(s, 'No video received. Check the host and retry.', true), 12000);
+    socket.onopen = () => {
+      if (s === session) socket.send(JSON.stringify({token,mode:rtc ? 'webrtc' : 'ws'}));
+    };
+    socket.onmessage = async e => {
+      if (session !== s) return;
+      try {
+        if (typeof e.data !== 'string') {
+          if (!rtc) decode(s, e.data);
+          return;
+        }
+        const msg = JSON.parse(e.data);
+        if (msg.error) failed(s, String(msg.error), !!s.peer);
+        else if (msg.ready && rtc) await offer(s);
+        else if (msg.answer && rtc) await s.peer.setRemoteDescription(msg.answer);
+      } catch { failed(s, 'Video setup failed.', true); }
+    };
+    socket.onclose = () => failed(s, 'Connection closed. Check the host and reconnect.', !!s.peer);
+  }
+
+  // The media fills the viewport with object-fit:contain. Letterbox strips do
+  // not belong to the desktop. A captured drag may end beyond the image.
+  function point(e, clamp) {
+    const s = session;
+    if (!s?.live) return;
+    const w = s.rtc ? video.videoWidth : canvas.width, h = s.rtc ? video.videoHeight : canvas.height;
+    if (!w || !h) return;
+    const scale = Math.min(innerWidth/w, innerHeight/h);
+    const x = (e.clientX - (innerWidth-w*scale)/2)/scale;
+    const y = (e.clientY - (innerHeight-h*scale)/2)/scale;
+    if (!clamp && (x < 0 || y < 0 || x >= w || y >= h)) return;
+    const norm = (v, size) => Math.round(Math.max(0,Math.min(size-1,Math.floor(v)))*65535/Math.max(size-1,1));
+    return {x:norm(x,w),y:norm(y,h)};
+  }
+  desktop.onpointermove = e => {
+    const pos = point(e, e.buttons !== 0);
+    if (pos) input({type:'move', ...pos});
+  };
+  function button(e, down) {
+    const pos = point(e, !down);
+    if (!pos) return;
+    if (down) {
+      desktop.focus();
+      desktop.setPointerCapture(e.pointerId);
+    }
+    input({type:'button', ...pos, button:e.button, down});
+  }
+  desktop.onpointerdown = e => button(e, true);
+  desktop.onpointerup = e => button(e, false);
+  desktop.onpointercancel = release;
+  desktop.oncontextmenu = e => e.preventDefault();
+  desktop.addEventListener('wheel', e => {
+    const pos = point(e, false);
+    if (!pos) return;
+    e.preventDefault();
+    const steps = v => Math.sign(v)*Math.min(5, Math.ceil(Math.abs(v)/(e.deltaMode ? 3 : 100)));
+    input({type:'wheel', ...pos, dx:steps(e.deltaX), dy:steps(e.deltaY)});
+  }, {passive:false});
+  function key(e) {
+    if (!session?.live || nav.contains(e.target)) return;
+    if (!e.code || e.isComposing) return;
+    e.preventDefault();
+    if (!e.repeat) input({type:'key',code:e.code,down:e.type === 'keydown'});
+  }
+  window.addEventListener('keydown', key);
+  window.addEventListener('keyup', key);
+  window.addEventListener('blur', release);
+  desktop.addEventListener('blur', release);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
+  window.addEventListener('pagehide', stop);
+
+  function start() { connect(!forceWS && !!window.RTCPeerConnection); }
+  el('retry').onclick = () => {
+    stop();
+    setTimeout(() => { if (!session) start(); }, 350);
+  };
+  start();
+})();
+</script>
+</html>
