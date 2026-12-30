@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 //go:embed login.html
@@ -19,6 +20,9 @@ var loginHTML []byte
 
 //go:embed fallback.js
 var fallback []byte
+
+//go:embed still.js
+var stillJS []byte
 
 func secret() string {
 	b := make([]byte, 24)
@@ -53,6 +57,27 @@ func orderBootstrap(html []byte) []byte {
 // The private Unix socket is the only listener Selkies opens. The tunnel
 // reaches this handler, which checks the session before any upgrade or API.
 func gateway(origin, token string, backend http.RoundTripper) http.Handler {
+	return sessionGateway(origin, token, backend, launchOptions{}, "", nil)
+}
+
+func sessionGateway(origin, token string, backend http.RoundTripper, opts launchOptions, mode string, env []string) http.Handler {
+	var tiles http.Handler
+	if opts.quality == "text" && mode == "X11" {
+		for _, item := range env {
+			if display, ok := strings.CutPrefix(item, "DISPLAY="); ok && localDisplay.MatchString(display) {
+				tiles = newTileHandler(display)
+				break
+			}
+		}
+	}
+	script := `<head><script src="/desk-fallback.js"`
+	if opts.quality == "text" || opts.quality == "fast" {
+		script += ` data-quality="` + opts.quality + `"`
+	}
+	script += `></script>`
+	if tiles != nil {
+		script += `<script defer src="/desk-still.js"></script>`
+	}
 	u, _ := url.Parse(origin)
 	secure := u.Scheme == "https"
 	name := "__Host-desk"
@@ -87,7 +112,7 @@ func gateway(origin, token string, backend http.RoundTripper) http.Handler {
 			if err != nil {
 				return err
 			}
-			b = bytes.Replace(orderBootstrap(b), []byte("<head>"), []byte("<head><script src=\"/desk-fallback.js\"></script>"), 1)
+			b = bytes.Replace(orderBootstrap(b), []byte("<head>"), []byte(script), 1)
 			r.Body = io.NopCloser(bytes.NewReader(b))
 			r.ContentLength = int64(len(b))
 			r.Header.Set("Content-Length", strconv.Itoa(len(b)))
@@ -131,6 +156,20 @@ func gateway(origin, token string, backend http.RoundTripper) http.Handler {
 		if r.URL.Path == "/desk-fallback.js" {
 			w.Header().Set("Content-Type", "text/javascript")
 			w.Write(fallback)
+			return
+		}
+		switch r.URL.Path {
+		case "/desk-still.js", "/desk-tiles":
+			if tiles == nil || r.Method != http.MethodGet || upgrade {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Path == "/desk-still.js" {
+				w.Header().Set("Content-Type", "text/javascript")
+				w.Write(stillJS)
+				return
+			}
+			tiles.ServeHTTP(w, r)
 			return
 		}
 		proxy.ServeHTTP(w, r)

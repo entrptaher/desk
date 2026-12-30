@@ -37,12 +37,14 @@ install_desk() {
     case "$(uname -s):$(uname -m)" in
         Linux:x86_64|Linux:amd64)
             arch=amd64
+            private=89e638ac0dab7518a194cc4c8f397fc95e0b99cb33152dcfefd871031bfec650
             previous=5845442d7ac33022bb3f1a5677accbe6be2a07c6d4344f6998fb2500f1ed46bc
 HEAD
 printf '            sha=%s ;;\n' "$(checksum desk-linux-amd64 | cut -d' ' -f1)"
 cat <<'HEAD'
         Linux:aarch64|Linux:arm64)
             arch=arm64
+            private=7faffded0d2336bf6d9c939482ce0d779a8feed38a965e51edcb5b000f34e6db
             previous=0ef79d1f12708daff49aadc4aac16b6c7c5b3344d92c5fc996b3f5b10969d184
 HEAD
 printf '            sha=%s ;;\n' "$(checksum desk-linux-arm64 | cut -d' ' -f1)"
@@ -61,7 +63,7 @@ cat <<'END'
         current=$(sha256sum < "$bin")
         current=${current%% *}
         case "$current" in
-            "$sha"|"$previous") ;;
+            "$sha"|"$previous"|"$private") ;;
             *) echo "A different executable exists at $bin. Left it untouched." >&2; exit 1 ;;
         esac
     fi
@@ -79,7 +81,7 @@ cat <<'END'
         else
             [ ! -L "$bin" ] && [ -f "$bin" ] || exit 1
             check=$(sha256sum < "$bin")
-            [ "${check%% *}" = "$previous" ] || exit 1
+            [ "${check%% *}" = "$current" ] || exit 1
             mv -f "$tmp" "$bin"
         fi
         trap - EXIT

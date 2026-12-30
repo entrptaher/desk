@@ -158,6 +158,7 @@ func serve(root string, args []string) error {
 	if err != nil {
 		return err
 	}
+	opts = opts.withDefaults()
 	listener, err := opts.listen()
 	if err != nil {
 		return err
@@ -203,8 +204,8 @@ func serve(root string, args []string) error {
 			}
 			switch {
 			case strings.HasPrefix(action, "link"):
-				if action != opts.linkAction() {
-					fmt.Fprintln(conn, "A session is already running in another mode. Run desk stop before switching.")
+				if !opts.acceptsLink(action) {
+					fmt.Fprintln(conn, settingsConflict)
 				} else {
 					fmt.Fprintln(conn, link)
 				}
@@ -255,7 +256,7 @@ func serve(root string, args []string) error {
 	socket := filepath.Join(dir, "selkies.sock")
 	transport := socketClient(socket)
 	defer transport.CloseIdleConnections()
-	mode, cmd := desktop(args[0], socket, origin, opts.headless)
+	mode, cmd := desktop(args[0], socket, origin, opts)
 	server, err = launch(cmd, nil)
 	if err != nil {
 		return err
@@ -284,13 +285,14 @@ func serve(root string, args []string) error {
 		}
 	}
 	token := secret()
-	gate = gateway(origin, token, transport)
+	gate = sessionGateway(origin, token, transport, opts, mode, cmd.Env)
 	link = origin + "/#" + token
 	if opts.publicURL != "" {
 		mode += " | " + origin + " -> " + listener.Addr().String()
 	} else if opts.local {
 		mode += " | " + listener.Addr().String()
 	}
+	mode += fmt.Sprintf(" | %s, target %d fps, GPU %s", opts.quality, opts.fps, opts.gpu)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()

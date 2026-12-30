@@ -10,6 +10,16 @@ requested=${2:-0}
 if [[ $# == 2 ]]; then
   [[ $requested =~ ^[1-9][0-9]{0,4}$ && $requested -le 65535 ]] || die 'invalid port'
 fi
+if ! $stop; then
+    quality=${DESK_QUALITY:-balanced}
+    fps=${DESK_FPS:-60}
+    gpu=${DESK_GPU:-auto}
+    if ! [[ $quality =~ ^(balanced|fast|text)$ && $fps =~ ^([1-9][0-9]|1[0-2][0-9])$ && $gpu =~ ^(auto|off|0|[1-9][0-9]{0,4})$ ]] ||
+       (( fps < 15 || fps > 120 )) || { [[ $gpu =~ ^[0-9]+$ ]] && (( gpu > 65535 )); }; then
+        echo 'Expected DESK_QUALITY=balanced|fast|text, DESK_FPS=15..120, DESK_GPU=auto|off|0..65535' >&2
+        exit 2
+    fi
+fi
 box=$(instabox get "$1" --json | jq -er '.id | select(test("^m_[A-Za-z0-9_-]+$"))')
 state="${XDG_STATE_HOME:-$HOME/.local/state}/desk-instabox/$box"
 ports() { instabox port ls "$box" --json | jq -ce '.ports | arrays'; }
@@ -75,6 +85,6 @@ url=$(jq -er '.url|rtrimstr("/")' "$state")
 instabox exec "$box" --timeout 240 --stdin -- sh -c '
   rmdir "$1" || exit 1
   sleep .2
-  exec sh -s -- --public-url "$2" --port "$3"
-' sh "$hold" "$url" "$port" < "$bundle"
+  exec sh -s -- --public-url "$2" --port "$3" --quality "$4" --fps "$5" --gpu "$6"
+' sh "$hold" "$url" "$port" "$quality" "$fps" "$gpu" < "$bundle"
 trap - EXIT

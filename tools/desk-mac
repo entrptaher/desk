@@ -6,6 +6,14 @@ if (( $# == 0 )) || [[ $1 == -h || $1 == --help ]]; then
     echo "Usage: DESK_PORT=9191 $0 [ssh options] user@host" >&2
     exit 2
 fi
+quality=${DESK_QUALITY:-balanced}
+fps=${DESK_FPS:-60}
+gpu=${DESK_GPU:-auto}
+if ! [[ $quality =~ ^(balanced|fast|text)$ && $fps =~ ^([1-9][0-9]|1[0-2][0-9])$ && $gpu =~ ^(auto|off|0|[1-9][0-9]{0,4})$ ]] ||
+   (( fps < 15 || fps > 120 )) || { [[ $gpu =~ ^[0-9]+$ ]] && (( gpu > 65535 )); }; then
+    echo 'Expected DESK_QUALITY=balanced|fast|text, DESK_FPS=15..120, DESK_GPU=auto|off|0..65535' >&2
+    exit 2
+fi
 port=${DESK_PORT-9191}
 if ! [[ $port =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
     echo 'DESK_PORT must be an integer from 1 to 65535.' >&2
@@ -36,7 +44,7 @@ if ! mux -o ExitOnForwardFailure=yes -O forward -L "127.0.0.1:$port:127.0.0.1:$p
     echo "Cannot forward port $port on this Mac. Try another DESK_PORT." >&2
     exit 1
 fi
-if ! output=$(mux -T "$host" "sh -s -- --local --port $port" < "$installer"); then
+if ! output=$(mux -T "$host" "sh -s -- --local --port $port --quality $quality --fps $fps --gpu $gpu" < "$installer"); then
     echo "Check Desk on Linux. If port $port is busy, choose another DESK_PORT." >&2
     exit 1
 fi

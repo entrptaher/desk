@@ -10,9 +10,22 @@ cd dist
 
 Use Go 1.24+, Bash, gzip, base64 and either sha256sum or shasum. The build makes a Linux installer and two launchers. Keep all three together. The root `install.sh` still downloads the published release.
 
-The target needs x86-64 or ARM64 Linux with glibc, gzip, base64 and sha256sum. The installer puts this build in `~/.local/bin/desk` and starts it. First use downloads Selkies and, for Cloudflare, cloudflared. The installer accepts the same build or v0.1.3 and refuses to replace other executables.
+The target needs x86-64 or ARM64 Linux with glibc, gzip, base64 and sha256sum. The installer puts this build in `~/.local/bin/desk` and starts it. First use downloads Selkies and, for Cloudflare, cloudflared. The installer accepts the same build, the previous private build or v0.1.3 and refuses to replace other executables.
 
 **Keep the entire printed link private.** Anyone with the link can control the desktop. Choose one route and open the link in your browser.
+
+## Video
+
+Start a fresh session to change settings. The defaults are balanced, 60 fps and automatic GPU detection.
+
+```sh
+DESK_QUALITY=fast DESK_FPS=60 ./desk-instabox my-box
+DESK_QUALITY=text ./desk-mac user@host
+```
+
+On Linux use `--quality balanced|fast|text`, `--fps 15..120` and `--gpu auto|off|N`. The helpers also accept `DESK_GPU`. The frame rate is a target. The browser chooses the decoder.
+
+Fast requests minimal buffering on healthy WebRTC connections. Sustained loss can temporarily increase the buffer. Text uses higher still-image quality. On supported local X11 displays it sends exact PNG updates after motion settles. Video stays available if capture fails.
 
 ## Instabox
 

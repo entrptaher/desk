@@ -31,6 +31,47 @@ func TestLaunchPorts(t *testing.T) {
 	}
 }
 
+func TestLaunchVideo(t *testing.T) {
+	for _, input := range []string{
+		"--quality", "--quality=", "--quality high", "--quality fast --quality=fast",
+		"--fps", "--fps=", "--fps 14", "--fps=121", "--fps 90.5", "--fps 60 --fps 60",
+		"--gpu", "--gpu=", "--gpu true", "--gpu -1", "--gpu=1.5", "--gpu 0 --gpu=off",
+	} {
+		if _, err := parseLaunch(strings.Fields(input)); err == nil {
+			t.Errorf("accepted %q", input)
+		}
+	}
+}
+
+func TestReuseVideoSettings(t *testing.T) {
+	parse := func(input string) launchOptions {
+		t.Helper()
+		opts, err := parseLaunch(strings.Fields(input))
+		if err != nil {
+			t.Fatal(input, err)
+		}
+		return opts
+	}
+	for _, route := range []string{"", "--local", "--localhost-run", "--public-url https://desk.example.test:8443"} {
+		active := parse(route + " --fps=120 --gpu 0 --quality fast").withDefaults()
+		for _, request := range []string{"", "--quality=fast", "--gpu=00", "--fps 120", "--fps 120 --gpu=0 --quality=fast"} {
+			if !active.acceptsLink(parse(route + " " + request).linkAction()) {
+				t.Errorf("cannot reuse %q with %q", route, request)
+			}
+		}
+		for _, request := range []string{"--quality balanced", "--quality text", "--fps=60", "--gpu auto", "--gpu off", "--gpu 1"} {
+			if active.acceptsLink(parse(route + " " + request).linkAction()) {
+				t.Errorf("ignored %q on %q", request, route)
+			}
+		}
+	}
+	defaults := parse("").withDefaults()
+	if !defaults.acceptsLink(parse("--quality balanced --fps 60 --gpu auto").linkAction()) ||
+		defaults.acceptsLink(parse("--local --gpu auto").linkAction()) || defaults.acceptsLink("linkfalse|fast") {
+		t.Error("failed to match default settings and route")
+	}
+}
+
 func TestLocalPortCollision(t *testing.T) {
 	// If an unrelated program already occupies 8844, leave it alone.
 	first, err := (launchOptions{local: true}).listen()

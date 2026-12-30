@@ -104,7 +104,7 @@ func TestExplicitHeadless(t *testing.T) {
 	t.Setenv("DISPLAY", ":1")
 	t.Setenv("SELKIES_PORT", "8080")
 	t.Setenv("GH_TOKEN", "dummy")
-	mode, cmd := desktop("/test/bin/selkies", "/private/desk.sock", "https://example.test", true)
+	mode, cmd := desktop("/test/bin/selkies", "/private/desk.sock", "https://example.test", launchOptions{headless: true}.withDefaults())
 	if mode != "virtual desktop" || cmd.Args[1] != "session" {
 		t.Fatal(mode)
 	}

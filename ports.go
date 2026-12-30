@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,16 @@ type launchOptions struct {
 	local, headless, localhostRun bool
 	publicURL                     string
 	port                          int // Zero means the user did not specify a port.
+	quality, gpu                  string
+	fps                           int
+}
+
+// Keep omitted settings distinct until we know this is a new session.
+func (opts launchOptions) withDefaults() launchOptions {
+	opts.quality = cmp.Or(opts.quality, "balanced")
+	opts.fps = cmp.Or(opts.fps, 60)
+	opts.gpu = cmp.Or(opts.gpu, "auto")
+	return opts
 }
 
 // A published port must have a browser origin, not a path or a login URL.
@@ -44,34 +55,58 @@ func parsePublicURL(value string) (string, error) {
 func parseLaunch(args []string) (launchOptions, error) {
 	var opts launchOptions
 	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--localhost-run":
+			opts.localhostRun = true
+			continue
+		case "--local":
+			opts.local = true
+			continue
+		case "--headless":
+			opts.headless = true
+			continue
+		}
 		name, value, inline := strings.Cut(args[i], "=")
-		switch {
-		case name == "--public-url":
+		if !inline && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		switch name {
+		case "--quality":
+			if opts.quality != "" || (value != "balanced" && value != "fast" && value != "text") {
+				return opts, errors.New("specify --quality once: balanced, fast or text")
+			}
+			opts.quality = value
+		case "--fps":
+			n, err := strconv.ParseUint(value, 10, 8)
+			if opts.fps != 0 || err != nil || n < 15 || n > 120 {
+				return opts, errors.New("specify --fps once with an integer from 15 to 120")
+			}
+			opts.fps = int(n)
+		case "--gpu":
+			if opts.gpu != "" {
+				return opts, errors.New("specify --gpu only once")
+			}
+			if value != "auto" && value != "off" {
+				n, err := strconv.ParseUint(value, 10, 16)
+				if err != nil {
+					return opts, errors.New("--gpu requires auto, off or a nonnegative index")
+				}
+				value = strconv.Itoa(int(n))
+			}
+			opts.gpu = value
+		case "--public-url":
 			if opts.publicURL != "" {
 				return opts, errors.New("specify --public-url only once")
-			}
-			if !inline && i+1 < len(args) {
-				i++
-				value = args[i]
 			}
 			origin, err := parsePublicURL(value)
 			if err != nil {
 				return opts, err
 			}
 			opts.publicURL = origin
-		case args[i] == "--localhost-run":
-			opts.localhostRun = true
-		case args[i] == "--local":
-			opts.local = true
-		case args[i] == "--headless":
-			opts.headless = true
-		case name == "--port":
+		case "--port":
 			if opts.port != 0 {
 				return opts, errors.New("specify --port only once")
-			}
-			if !inline && i+1 < len(args) {
-				i++
-				value = args[i]
 			}
 			n, err := strconv.ParseUint(value, 10, 16)
 			if err != nil || n == 0 {
@@ -102,6 +137,32 @@ func parseLaunch(args []string) (launchOptions, error) {
 }
 
 func (opts launchOptions) linkAction() string {
+	route := opts.linkRoute()
+	if opts.quality == "" && opts.fps == 0 && opts.gpu == "" {
+		return route
+	}
+	return fmt.Sprintf("%s|%s|%d|%s", route, opts.quality, opts.fps, opts.gpu)
+}
+
+const settingsConflict = "Desk is already running with different settings. Run desk stop before changing settings."
+
+// Old clients send only the route. Each omitted flag accepts the active value.
+func (opts launchOptions) acceptsLink(action string) bool {
+	route, settings, specified := strings.Cut(action, "|")
+	if route != opts.linkRoute() {
+		return false
+	}
+	if !specified {
+		return true
+	}
+	fields := strings.Split(settings, "|")
+	return len(fields) == 3 &&
+		(fields[0] == "" || fields[0] == opts.quality) &&
+		(fields[1] == "0" || fields[1] == strconv.Itoa(opts.fps)) &&
+		(fields[2] == "" || fields[2] == opts.gpu)
+}
+
+func (opts launchOptions) linkRoute() string {
 	if opts.publicURL != "" {
 		return "linkpublic:" + strconv.Itoa(opts.port) + ":" + opts.publicURL
 	}

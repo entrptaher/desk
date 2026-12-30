@@ -18,7 +18,11 @@ import (
 )
 
 const usage = `desk [--headless] [--local [--port N] | --localhost-run | --public-url URL [--port N]]
+     [--quality balanced|fast|text] [--fps N] [--gpu auto|off|N]
                               Open a desktop or print its active link
+--quality MODE                balanced (default), fast for motion, text for crisp stills
+--fps N                       Target frame rate (15-120, default 60)
+--gpu auto|off|N              Auto-select hardware (default), force CPU, or pick an encoder GPU
 --local                       Use 127.0.0.1:8844 or a free port if busy
 --localhost-run               Use the localhost.run SSH tunnel instead of Cloudflare
 --public-url URL              Use an existing HTTPS route to 127.0.0.1:8844 or --port N
@@ -97,6 +101,9 @@ func run(args []string) error {
 		link := strings.TrimSpace(reply.String())
 		if link == starting {
 			return errors.New(starting)
+		}
+		if link == settingsConflict {
+			return errors.New(settingsConflict)
 		}
 		return opts.printLink(os.Stdout, link)
 	}
