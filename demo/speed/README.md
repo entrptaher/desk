@@ -39,13 +39,17 @@ after the recording.
 
 ## Repeat it
 
+Use disposable machines only. These scripts close applications, replace browser profiles, and change network settings. The launch scene replays a command for illustration. The recorded host started Desk with `DISPLAY=:9` and an explicit public URL. The standard launcher does not set that variable. For an existing published port, pass the same display and origin to Desk directly. The FPS labels are rounded medians of nonzero samples from these takes. Recalculate them before using new footage.
+
 Host box: a plain background, Papirus icons at 48 px, Inter text and one file
 manager window to drag.
 
 ```sh
 instabox push my-box demo/speed/box/host-desktop.sh /data/home/host-desktop.sh
 instabox exec my-box -- /data/home/host-desktop.sh :9
-./dist/desk-instabox my-box 41812      # publishes the port, starts Desk, prints the link
+# Use a dedicated box with this branch installed and port 41812 free.
+url=$(instabox port publish my-box 41812 --public --name Desk --json | jq -er .url)
+instabox exec my-box -- "DISPLAY=:9 ~/.local/bin/desk --public-url '$url' --port 41812"
 instabox push my-box demo/speed/box/place-window.sh /data/home/place-window.sh
 instabox exec my-box -- /data/home/place-window.sh 525 174
 ```
@@ -62,6 +66,8 @@ instabox exec desk-client -- /data/home/take.sh fast
 instabox exec desk-client -- /data/home/delay-up.sh 300
 instabox exec desk-client -- /data/home/take.sh slow
 instabox exec desk-client -- /data/home/delay-down.sh
+instabox exec my-box -- '~/.local/bin/desk stop'
+instabox port unpublish my-box 41812
 ```
 
 Pull the two takes back and cut the video:

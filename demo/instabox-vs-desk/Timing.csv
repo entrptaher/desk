@@ -1,0 +1,13 @@
+action,description,input,instabox_ms,desk_ms,instabox_frame,desk_frame
+1,Select Design,click,376,41,116,96
+2,Open Design,Enter,418,50,181,159
+3,Select all,Ctrl+KeyA,382,47,250,230
+4,List view,Ctrl+Digit2,399,47,320,299
+5,Icon view,Ctrl+Digit1,382,47,388,368
+6,Clear selection,click,379,27,448,427
+7,Select Concept,click,382,31,495,474
+8,Go back,Backspace,429,94,562,542
+9,Select all,Ctrl+KeyA,406,54,642,621
+10,List view,Ctrl+Digit2,393,40,700,679
+11,Icon view,Ctrl+Digit1,520,34,761,732
+12,Clear selection,click,396,27,803,781

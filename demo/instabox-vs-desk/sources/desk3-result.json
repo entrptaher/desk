@@ -1,0 +1,122 @@
+[
+  {
+    "id": 1,
+    "name": "Select Design",
+    "action": "click",
+    "input_ms": 1559.48,
+    "frame": 96,
+    "half_ms": 41,
+    "early_ms": 41,
+    "late_ms": 41
+  },
+  {
+    "id": 2,
+    "name": "Open Design",
+    "action": "Enter",
+    "input_ms": 2600.48,
+    "frame": 159,
+    "half_ms": 50,
+    "early_ms": 50,
+    "late_ms": 83
+  },
+  {
+    "id": 3,
+    "name": "Select all",
+    "action": "Ctrl+KeyA",
+    "input_ms": 3786.48,
+    "frame": 230,
+    "half_ms": 47,
+    "early_ms": 47,
+    "late_ms": 47
+  },
+  {
+    "id": 4,
+    "name": "List view",
+    "action": "Ctrl+Digit2",
+    "input_ms": 4936.48,
+    "frame": 299,
+    "half_ms": 47,
+    "early_ms": 47,
+    "late_ms": 47
+  },
+  {
+    "id": 5,
+    "name": "Icon view",
+    "action": "Ctrl+Digit1",
+    "input_ms": 6086.48,
+    "frame": 368,
+    "half_ms": 47,
+    "early_ms": 47,
+    "late_ms": 47
+  },
+  {
+    "id": 6,
+    "name": "Clear selection",
+    "action": "click",
+    "input_ms": 7089.48,
+    "frame": 427,
+    "half_ms": 27,
+    "early_ms": 27,
+    "late_ms": 27
+  },
+  {
+    "id": 7,
+    "name": "Select Concept",
+    "action": "click",
+    "input_ms": 7869.48,
+    "frame": 474,
+    "half_ms": 31,
+    "early_ms": 31,
+    "late_ms": 31
+  },
+  {
+    "id": 8,
+    "name": "Go back",
+    "action": "Backspace",
+    "input_ms": 8939.48,
+    "frame": 542,
+    "half_ms": 94,
+    "early_ms": 61,
+    "late_ms": 94
+  },
+  {
+    "id": 9,
+    "name": "Select all",
+    "action": "Ctrl+KeyA",
+    "input_ms": 10296.48,
+    "frame": 621,
+    "half_ms": 54,
+    "early_ms": 54,
+    "late_ms": 54
+  },
+  {
+    "id": 10,
+    "name": "List view",
+    "action": "Ctrl+Digit2",
+    "input_ms": 11276.48,
+    "frame": 679,
+    "half_ms": 40,
+    "early_ms": 40,
+    "late_ms": 40
+  },
+  {
+    "id": 11,
+    "name": "Icon view",
+    "action": "Ctrl+Digit1",
+    "input_ms": 12166.48,
+    "frame": 732,
+    "half_ms": 34,
+    "early_ms": 34,
+    "late_ms": 34
+  },
+  {
+    "id": 12,
+    "name": "Clear selection",
+    "action": "click",
+    "input_ms": 12989.48,
+    "frame": 781,
+    "half_ms": 27,
+    "early_ms": 27,
+    "late_ms": 27
+  }
+]

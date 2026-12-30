@@ -1,5 +1,7 @@
 # Desk at native 1080p
 
+[Instabox vs Desk](./instabox-vs-desk/README.md) · [The same drag with added delay](./speed/README.md)
+
 [Watch or download the 30-second demo](./Desk-1080p.mp4?raw=1) · [Inspect a frame](./code.png) · [Run this build](../tools/README.md)
 
 Two T3OS sandboxes connected over direct WebRTC (UDP). The host ran [Orbit](./orbit.py). Chrome on the second machine received the desktop. IPinfo and ipwho.is both placed the host’s network exit in New York, US, and the viewer’s in Strasbourg, France. These are approximate IP locations, not verified data center addresses.
