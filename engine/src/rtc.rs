@@ -12,11 +12,14 @@ use tokio::{sync::Notify, time::timeout};
 use webrtc::{
     api::{
         APIBuilder,
-        interceptor_registry::register_default_interceptors,
+        interceptor_registry::{configure_rtcp_reports, configure_twcc_receiver_only},
         media_engine::{MIME_TYPE_H264, MediaEngine},
     },
     ice_transport::ice_server::RTCIceServer,
-    interceptor::registry::Registry,
+    interceptor::{
+        nack::{generator::Generator, responder::Responder},
+        registry::Registry,
+    },
     peer_connection::{
         RTCPeerConnection,
         configuration::RTCConfiguration,
@@ -33,14 +36,49 @@ use webrtc::{
         packetizer::{Packetizer, new_packetizer},
         sequence::new_random_sequencer,
     },
-    rtp_transceiver::rtp_codec::{
-        RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
-        RTCRtpHeaderExtensionParameters, RTPCodecType,
+    rtp_transceiver::{
+        RTCPFeedback,
+        rtp_codec::{
+            RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+            RTCRtpHeaderExtensionParameters, RTPCodecType,
+        },
     },
     track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
 
 use super::{Controls, INPUT_LIMIT, Options, capture::Frame, stream};
+
+const RTP_MTU: usize = 1160;
+
+// Budget half a second plus 25% burst allowance at ~1,000 payload bytes
+// per packet. The responder takes a power-of-two exponent, not a count.
+fn history_log2(kbps: u32) -> u8 {
+    let packets = (u64::from(kbps) * 625).div_ceil(8 * 1000);
+    packets.clamp(512, 8192).next_power_of_two().ilog2() as u8
+}
+
+// Mirror webrtc-rs 0.14's default chain, changing only the NACK history.
+// configure_nack installs an unconfigurable 8,192-slot responder.
+fn interceptors(media: &mut MediaEngine, kbps: u32) -> Result<Registry> {
+    for parameter in ["", "pli"] {
+        media.register_feedback(
+            RTCPFeedback {
+                typ: "nack".into(),
+                parameter: parameter.into(),
+            },
+            RTPCodecType::Video,
+        );
+    }
+    let mut registry = Registry::new();
+    registry.add(Box::new(
+        Responder::builder().with_log2_size(history_log2(kbps)),
+    ));
+    registry.add(Box::new(Generator::builder()));
+    Ok(configure_twcc_receiver_only(
+        configure_rtcp_reports(registry),
+        media,
+    )?)
+}
 
 const LOW_DELAY: HeaderExtension = HeaderExtension::PlayoutDelay(PlayoutDelayExtension {
     min_delay: 0,
@@ -84,7 +122,7 @@ pub(super) async fn session(ws: &mut WebSocket, options: &Options) -> Result<()>
         RTPCodecType::Video,
         None,
     )?;
-    let interceptors = register_default_interceptors(Registry::new(), &mut media)?;
+    let interceptors = interceptors(&mut media, options.bitrate)?;
     let api = APIBuilder::new()
         .with_media_engine(media)
         .with_interceptor_registry(interceptors)
@@ -267,7 +305,7 @@ impl Packets {
     fn new() -> Self {
         Self {
             packetizer: Box::new(new_packetizer(
-                1160,
+                RTP_MTU,
                 125,
                 0,
                 Box::new(H264Payloader::default()),
@@ -290,8 +328,43 @@ impl Packets {
         } else {
             self.epoch = Some(captured_at);
         }
-        Ok(self.packetizer.packetize(data, 0)?)
+        let mut packets = self.packetizer.packetize(data, 0)?;
+        // The H.264 payloader borrows small NALs from the source Bytes,
+        // while FU-A fragments already own their data. Don't let one small
+        // slice pin an entire large access unit in the retransmission ring.
+        if data.len() > RTP_MTU {
+            let source = data.as_ptr_range();
+            for packet in &mut packets {
+                if source.contains(&packet.payload.as_ptr()) {
+                    packet.payload = Bytes::copy_from_slice(&packet.payload);
+                }
+            }
+        }
+        Ok(packets)
     }
+}
+
+#[test]
+fn nack_history_scales_with_rate_and_stays_bounded() {
+    for (kbps, expected) in [(500, 512), (12000, 1024), (24000, 2048), (100000, 8192)] {
+        assert_eq!(1u32 << history_log2(kbps), expected);
+    }
+    assert_eq!(history_log2(u32::MAX), 13);
+}
+
+#[test]
+fn small_nal_does_not_retain_a_large_frame() {
+    let mut data = vec![0, 0, 0, 1, 0x41, 8, 9, 0, 0, 0, 1, 0x41];
+    data.extend([7; 3000]);
+    let data = Bytes::from(data);
+    let packets = Packets::new().frame(&data, Instant::now()).unwrap();
+    assert_eq!(packets[0].payload.as_ref(), &[0x41, 8, 9]);
+    assert!(packets.len() > 2);
+    assert!(
+        packets
+            .iter()
+            .all(|p| !data.as_ptr_range().contains(&p.payload.as_ptr()))
+    );
 }
 
 #[test]
