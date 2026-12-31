@@ -45,3 +45,7 @@ Use an X server with XTEST and 24-bit little-endian TrueColor in 32-bit pixels. 
 ## Design and licensing
 
 Desk uses absolute frame deadlines and briefly re-encodes the last converted picture when XDamage reports no changes. These ideas come from [Airhand’s architecture notes](https://github.com/sqlpxc/airhand/blob/main/docs/architecture.md) ([MIT license](https://github.com/sqlpxc/airhand/blob/main/LICENSE)). Desk implements them independently. No Airhand source was copied. The linked [libx264](https://www.videolan.org/developers/x264.html) has separate licensing terms.
+
+Desk timestamps RTP at capture and requests zero playout delay when the browser negotiates that extension. Under load, the viewer keeps only the latest pending hover position. The adaptive WebSocket window uses transport pongs. A proxy can reply before the viewer sees a frame. Desk independently implements the queue-control idea from [MIT-licensed BloodDesk 3.4.5](https://github.com/Dafenxz0/blooddesk/blob/v3.4.5/src/net.blood#L3060-L3100). No BloodDesk code was copied.
+
+Set `DESK_STATS=1` on the host for diagnostics. Add `?stats=1` before the link fragment to inspect `window.__deskStats` in the browser. Available fields depend on the browser and transport. These timings do not measure end-to-end input delay.

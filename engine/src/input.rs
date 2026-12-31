@@ -1,7 +1,13 @@
 //! XTEST input for one authenticated desktop session, on its own blocking thread.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::sync::mpsc::Receiver;
 use x11rb::{
     CURRENT_TIME,
@@ -124,7 +130,7 @@ enum Held {
 }
 
 impl Held {
-    fn send(self, x: &RustConnection, down: bool) -> Result<()> {
+    fn send(self, input: &Input, down: bool) -> Result<()> {
         let (event, detail) = match self {
             Self::Key(key) => (
                 if down {
@@ -143,12 +149,18 @@ impl Held {
                 btn,
             ),
         };
-        x.xtest_fake_input(event, detail, CURRENT_TIME, 0, 0, 0, 0)?;
+        // Only real key/button transitions (including wheel steps) reach here.
+        // Flag before XTEST so capture sees the hint on the resulting damage.
+        input.urgent.store(true, Ordering::Relaxed);
+        input
+            .x
+            .xtest_fake_input(event, detail, CURRENT_TIME, 0, 0, 0, 0)?;
         Ok(())
     }
 }
 
 struct Input {
+    urgent: Arc<AtomicBool>,
     x: RustConnection,
     root: Window,
     width: u16,
@@ -158,7 +170,7 @@ struct Input {
 }
 
 impl Input {
-    fn new() -> Result<Self> {
+    fn new(urgent: Arc<AtomicBool>) -> Result<Self> {
         let (x, screen) = x11rb::connect(None)?;
         x.xtest_get_version(2, 2)?.reply()?;
         let setup = x.setup();
@@ -180,6 +192,7 @@ impl Input {
             keys.entry(syms[0]).or_insert(code);
         }
         Ok(Self {
+            urgent,
             x,
             root,
             width,
@@ -210,12 +223,12 @@ impl Input {
             }
             _ => return Ok(()),
         }
-        item.send(&self.x, down)
+        item.send(self, down)
     }
 
     fn release(&mut self) -> Result<()> {
         while let Some(item) = self.held.pop() {
-            item.send(&self.x, false)?;
+            item.send(self, false)?;
         }
         self.x.flush()?;
         Ok(())
@@ -238,8 +251,8 @@ impl Input {
                     (dx, if dx < 0 { 6 } else { 7 }),
                 ] {
                     for _ in 0..steps.unsigned_abs().min(5) {
-                        Held::Button(b).send(&self.x, true)?;
-                        Held::Button(b).send(&self.x, false)?;
+                        Held::Button(b).send(self, true)?;
+                        Held::Button(b).send(self, false)?;
                     }
                 }
             }
@@ -268,8 +281,8 @@ fn parse(raw: &str) -> Option<Event> {
     serde_json::from_str(raw).ok()
 }
 
-pub fn run(mut rx: Receiver<String>) -> Result<()> {
-    let mut input = Input::new()?;
+pub fn run(mut rx: Receiver<String>, urgent: Arc<AtomicBool>) -> Result<()> {
+    let mut input = Input::new(urgent)?;
     while let Some(raw) = rx.blocking_recv() {
         if let Some(event) = parse(&raw) {
             input.handle(event)?;

@@ -41,8 +41,15 @@
 (() => {
   "use strict";
   const token = location.hash.slice(1);
-  const forceWS = new URLSearchParams(location.search).get('mode') === 'ws';
-  if (location.hash) history.replaceState(null, '', location.pathname + (forceWS ? '?mode=ws' : ''));
+  const params = new URLSearchParams(location.search);
+  const forceWS = params.get('mode') === 'ws';
+  const measure = params.get('stats') === '1';
+  if (location.hash) {
+    const clean = new URLSearchParams();
+    if (forceWS) clean.set('mode', 'ws');
+    if (measure) clean.set('stats', '1');
+    history.replaceState(null, '', location.pathname + (clean.size ? '?' + clean : ''));
+  }
   const el = id => document.getElementById(id);
   const video = el('stream'), canvas = el('screen'), desktop = el('desktop');
   const tools = el('tools'), toggle = el('toggle'), nav = document.querySelector('nav');
@@ -86,12 +93,45 @@
       if (!nav.matches(':hover,:focus-within')) toolbar(false);
     }, 2500);
   }
-  function input(event) {
+  // WebRTC reports compositor submissions. For WebSocket count canvas draws.
+  function sample(stats, time, frame) {
+    if (stats.presentationTime !== null) stats.gapMs = time - stats.presentationTime;
+    stats.presentationTime = time;
+    stats.samples++;
+    if (!frame) return;
+    stats.presentedFrames = frame.presentedFrames;
+    stats.rtpTimestamp = frame.rtpTimestamp ?? null;
+    stats.decodeMs = frame.processingDuration == null ? null : frame.processingDuration * 1000;
+    stats.receiveToPresentMs = frame.receiveTime == null ? null : time - frame.receiveTime;
+  }
+
+  // Retain one pending hover under pressure. Send it before any ordered input,
+  // including the first drag event. Do not delay ordinary uncongested moves.
+  const hoverLimit = 256;
+  function flushHover(s) {
+    if (session !== s || !s.hover) return;
+    const move = s.hover;
+    s.hover = null;
+    input(move, true);
+  }
+  function input(event, hover = false) {
     const s = session;
     if (!s?.live) return;
     const link = s.rtc ? s.channel : s.socket;
     if (s.rtc ? link.readyState !== 'open' : link.readyState !== WebSocket.OPEN) return;
-    if (event.type === 'move' && link.bufferedAmount > 16384) return;
+    if (s.hover && hover && s.stats) s.stats.coalescedMoves++;
+    if (hover && link.bufferedAmount > hoverLimit) {
+      s.hover = event;
+      // Only RTC has bufferedamountlow. Poll WebSocket while a move is pending.
+      if (!s.rtc && !s.poll) s.poll = setTimeout(() => { s.poll = null; flushHover(s); }, 16);
+      return;
+    }
+    if (s.hover) {
+      if (!hover) link.send(JSON.stringify(s.hover));
+      s.hover = null;
+      clearTimeout(s.poll);
+      s.poll = null;
+    }
     link.send(JSON.stringify(event));
   }
   function release() { input({type:'release'}); }
@@ -101,6 +141,10 @@
     release();
     session = null;
     window.__deskMode = null;
+    if (s.stats) delete window.__deskStats;
+    if (s.frameId != null) video.cancelVideoFrameCallback?.(s.frameId);
+    clearTimeout(s.poll);
+    clearTimeout(s.recovery);
     clearTimeout(s.timeout);
     clearTimeout(s.disconnect);
     clearTimeout(hideTimer);
@@ -142,11 +186,20 @@
     s.socket.send('{"keyframe":true}');
   }
 
+  function recover(s) {
+    if (s !== session || s.decoder || s.recovery) return;
+    requestKeyframe(s);
+    // A static desktop may send no more deltas to trigger a retry.
+    s.recovery = setTimeout(() => { s.recovery = null; recover(s); }, 750);
+  }
+
   async function offer(s) {
     const peer = s.peer = new RTCPeerConnection({
       iceServers:[{urls:'stun:stun.l.google.com:19302'}]
     });
     const channel = s.channel = peer.createDataChannel('input', {ordered:true});
+    channel.bufferedAmountLowThreshold = hoverLimit;
+    channel.onbufferedamountlow = () => flushHover(s);
     channel.onopen = () => connected(s);
     channel.onclose = () => failed(s, 'Input channel closed.', true);
     peer.onconnectionstatechange = () => {
@@ -168,6 +221,14 @@
       video.hidden = false;
       video.onloadeddata = () => { s.picture = true; connected(s); };
       video.srcObject = new MediaStream([e.track]);
+      if (s.stats && video.requestVideoFrameCallback && s.frameId == null) {
+        const onFrame = (_, frame) => {
+          if (session !== s) return;
+          sample(s.stats, frame.presentationTime, frame);
+          s.frameId = video.requestVideoFrameCallback(onFrame);
+        };
+        s.frameId = video.requestVideoFrameCallback(onFrame);
+      }
       video.play().catch(() => failed(s, 'Video playback failed.', true));
     };
     await peer.setLocalDescription(await peer.createOffer());
@@ -198,31 +259,42 @@
   function decode(s, data) {
     const unit = accessUnit(new Uint8Array(data));
     if (!unit) return;
+    // An ordinary burst should drain without breaking the prediction chain.
+    // Ask early for a replacement. Only discard queued work at a fresh IDR
+    // or the hard limit, following BloodDesk's bounded queue principle.
+    const queued = s.decoder?.decodeQueueSize ?? 0;
+    const refresh = unit.key && unit.codec;
+    if (queued >= 24 || (queued >= 2 && refresh)) {
+      s.decoder.close();
+      s.decoder = null;
+      if (s.stats) s.stats.decoderResets++;
+    } else if (queued >= 8) {
+      requestKeyframe(s);
+    }
     if (!s.decoder) {
-      if (!unit.key || !unit.codec) { requestKeyframe(s); return; }
+      if (!refresh) { recover(s); return; }
+      clearTimeout(s.recovery);
+      s.recovery = null;
       const ctx = canvas.getContext('2d', {alpha:false, desynchronized:true});
-      s.decoder = new VideoDecoder({
+      const decoder = s.decoder = new VideoDecoder({
         output(frame) {
           try {
-            if (s !== session) return;
+            if (s !== session || decoder !== s.decoder) return;
             if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
               canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
             }
             ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            if (s.stats) sample(s.stats, performance.now());
             canvas.hidden = false;
             s.picture = true;
             connected(s);
           } finally { frame.close(); }
         },
-        error() { failed(s, 'This browser cannot decode the H.264 stream.'); }
+        error() {
+          if (decoder === s.decoder) failed(s, 'This browser cannot decode the H.264 stream.');
+        }
       });
       s.decoder.configure({codec:unit.codec, optimizeForLatency:true, hardwareAcceleration:'no-preference'});
-    }
-    if (s.decoder.decodeQueueSize > 4) {
-      s.decoder.close();
-      s.decoder = null;
-      requestKeyframe(s);
-      return;
     }
     s.decoder.decode(new EncodedVideoChunk({
       type:unit.key ? 'key' : 'delta', data, timestamp:Math.round(performance.now()*1000)
@@ -242,6 +314,11 @@
     status('Connecting…', rtc ? 'WebRTC' : 'WebSocket');
     const socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
     const s = session = {socket, rtc};
+    if (measure) s.stats = window.__deskStats = {
+      mode:rtc ? 'webrtc' : 'websockets', samples:0, presentedFrames:null,
+      presentationTime:null, gapMs:null, rtpTimestamp:null, decodeMs:null,
+      receiveToPresentMs:null, coalescedMoves:0, decoderResets:0
+    };
     socket.binaryType = 'arraybuffer';
     s.timeout = setTimeout(() => failed(s, 'No video received. Check the host and retry.', true), 12000);
     socket.onopen = () => {
@@ -279,7 +356,7 @@
   }
   desktop.onpointermove = e => {
     const pos = point(e, e.buttons !== 0);
-    if (pos) input({type:'move', ...pos});
+    if (pos) input({type:'move', ...pos}, e.buttons === 0);
   };
   function button(e, down) {
     const pos = point(e, !down);

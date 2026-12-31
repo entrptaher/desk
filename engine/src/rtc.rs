@@ -8,10 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use axum::extract::ws::{Message, WebSocket};
 use bytes::Bytes;
 use serde::Deserialize;
-use tokio::{
-    sync::{Mutex, Notify},
-    time::timeout,
-};
+use tokio::{sync::Notify, time::timeout};
 use webrtc::{
     api::{
         APIBuilder,
@@ -31,15 +28,32 @@ use webrtc::{
     },
     rtp::{
         codecs::h264::H264Payloader,
+        extension::{HeaderExtension, playout_delay_extension::PlayoutDelayExtension},
         packet::Packet,
         packetizer::{Packetizer, new_packetizer},
         sequence::new_random_sequencer,
     },
-    rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType},
-    track::track_local::{TrackLocalWriter, track_local_static_rtp::TrackLocalStaticRTP},
+    rtp_transceiver::rtp_codec::{
+        RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability,
+        RTCRtpHeaderExtensionParameters, RTPCodecType,
+    },
+    track::track_local::track_local_static_rtp::TrackLocalStaticRTP,
 };
 
-use super::{Controls, INPUT_LIMIT, Options, stream};
+use super::{Controls, INPUT_LIMIT, Options, capture::Frame, stream};
+
+const LOW_DELAY: HeaderExtension = HeaderExtension::PlayoutDelay(PlayoutDelayExtension {
+    min_delay: 0,
+    max_delay: 0,
+});
+
+// TrackLocalStaticRTP uses the one-byte header format for a three-byte hint.
+// Never force an unoffered extension or send an invalid ID in that format.
+fn negotiated_delay(params: &[RTCRtpHeaderExtensionParameters]) -> bool {
+    params
+        .iter()
+        .any(|p| p.uri == LOW_DELAY.uri() && (1..=14).contains(&p.id))
+}
 
 #[derive(Deserialize)]
 struct Offer {
@@ -63,6 +77,13 @@ pub(super) async fn session(ws: &mut WebSocket, options: &Options) -> Result<()>
         },
         RTPCodecType::Video,
     )?;
+    media.register_header_extension(
+        RTCRtpHeaderExtensionCapability {
+            uri: LOW_DELAY.uri().into_owned(),
+        },
+        RTPCodecType::Video,
+        None,
+    )?;
     let interceptors = register_default_interceptors(Registry::new(), &mut media)?;
     let api = APIBuilder::new()
         .with_media_engine(media)
@@ -77,16 +98,17 @@ pub(super) async fn session(ws: &mut WebSocket, options: &Options) -> Result<()>
             ..Default::default()
         })
         .await?;
-    let peer = Peer {
+    let mut peer = Peer {
         pc,
         track: Arc::new(TrackLocalStaticRTP::new(
             codec,
             "video".into(),
             "desktop".into(),
         )),
-        packets: Mutex::new(Packets::new()),
+        packets: Packets::new(),
+        extensions: vec![],
     };
-    let result = stream(ws, options, Some(&peer)).await;
+    let result = stream(ws, options, Some(&mut peer)).await;
     peer.pc.close().await?;
     result
 }
@@ -94,12 +116,13 @@ pub(super) async fn session(ws: &mut WebSocket, options: &Options) -> Result<()>
 pub(super) struct Peer {
     pc: RTCPeerConnection,
     track: Arc<TrackLocalStaticRTP>,
-    packets: Mutex<Packets>,
+    packets: Packets,
+    extensions: Vec<HeaderExtension>,
 }
 
 impl Peer {
     pub(super) async fn connect(
-        &self,
+        &mut self,
         ws: &mut WebSocket,
         controls: &Arc<Controls>,
         ended: &Arc<Notify>,
@@ -151,6 +174,14 @@ impl Peer {
             result=timeout(Duration::from_secs(10), ready.notified())=> result?,
             _=ended.notified()=>bail!("connection failed"),
             _=ws.recv()=>bail!("signaling interrupted"),
+        }
+        let negotiated = sender.get_parameters().await;
+        let low_delay = negotiated_delay(&negotiated.rtp_parameters.header_extensions);
+        if low_delay {
+            self.extensions.push(LOW_DELAY);
+        }
+        if std::env::var_os("DESK_STATS").is_some() {
+            eprintln!("WebRTC playout-delay negotiated={low_delay}");
         }
         let keyframe = controls.keyframe.clone();
         tokio::spawn(async move {
@@ -215,10 +246,11 @@ impl Peer {
         }));
     }
 
-    pub(super) async fn write(&self, data: &Bytes) -> Result<()> {
-        let packets = self.packets.lock().await.frame(data, Instant::now())?;
-        for packet in packets {
-            self.track.write_rtp(&packet).await?;
+    pub(super) async fn write(&mut self, frame: &Frame) -> Result<()> {
+        for packet in self.packets.frame(&frame.data, frame.captured_at)? {
+            self.track
+                .write_rtp_with_extensions(&packet, &self.extensions)
+                .await?;
         }
         Ok(())
     }
@@ -228,7 +260,8 @@ impl Peer {
 // 90 kHz RTP clock before packetizing the current picture, not the next one.
 struct Packets {
     packetizer: Box<dyn Packetizer + Send + Sync>,
-    last: Instant,
+    epoch: Option<Instant>,
+    ticks: u64,
 }
 impl Packets {
     fn new() -> Self {
@@ -241,13 +274,22 @@ impl Packets {
                 Box::new(new_random_sequencer()),
                 90_000,
             )),
-            last: Instant::now(),
+            epoch: None,
+            ticks: 0,
         }
     }
-    fn frame(&mut self, data: &Bytes, now: Instant) -> Result<Vec<Packet>> {
-        let ticks = (now.duration_since(self.last).as_secs_f64() * 90000.).round() as u32;
-        self.last = now;
-        self.packetizer.skip_samples(ticks.max(1));
+    fn frame(&mut self, data: &Bytes, captured_at: Instant) -> Result<Vec<Packet>> {
+        // RFC 6184: timestamp the sampling instant. Relative to the first
+        // sample, rounding errors cannot accumulate as encode times vary.
+        if let Some(epoch) = self.epoch {
+            let elapsed = captured_at.saturating_duration_since(epoch);
+            let ticks = (elapsed.as_secs_f64() * 90_000.).round() as u64;
+            let next = ticks.max(self.ticks + 1);
+            self.packetizer.skip_samples((next - self.ticks) as u32);
+            self.ticks = next;
+        } else {
+            self.epoch = Some(captured_at);
+        }
         Ok(self.packetizer.packetize(data, 0)?)
     }
 }
@@ -280,4 +322,37 @@ fn rtp_fragments_keep_one_timestamp_and_idle_gap() {
         next[0].header.sequence_number,
         frame.last().unwrap().header.sequence_number.wrapping_add(1)
     );
+}
+
+#[test]
+fn playout_hint_requires_matching_negotiated_extension() {
+    let mut params = RTCRtpHeaderExtensionParameters {
+        uri: "urn:ietf:params:rtp-hdrext:sdes:mid".to_owned(),
+        id: 6,
+    };
+    assert!(!negotiated_delay(&[]));
+    assert!(!negotiated_delay(std::slice::from_ref(&params)));
+    params.uri = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay".to_owned();
+    assert!(negotiated_delay(std::slice::from_ref(&params)));
+    params.id = 15;
+    assert!(!negotiated_delay(&[params]));
+}
+
+#[test]
+fn capture_clock_resists_rounding_drift_and_encodes_repeated_instants() {
+    let mut packets = Packets::new();
+    let data = Bytes::from_static(&[0, 0, 0, 1, 0x65, 1]);
+    let start = Instant::now();
+    let base = packets.frame(&data, start).unwrap()[0].header.timestamp;
+    let mut timestamp = 0;
+    for us in [1, 2, 16_683, 33_366, 50_049, 66_732, 83_415, 100_098] {
+        let sample = start + Duration::from_micros(us);
+        let t = packets.frame(&data, sample).unwrap()[0]
+            .header
+            .timestamp
+            .wrapping_sub(base);
+        assert!(t > timestamp);
+        timestamp = t;
+    }
+    assert_eq!(timestamp, 9009);
 }

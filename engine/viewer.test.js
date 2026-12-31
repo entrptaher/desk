@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const script = fs.readFileSync(__dirname + '/viewer.html', 'utf8').split('<script>')[1].split('</script>')[0];
 const token = 'a'.repeat(32);
 function page({hash = '#' + token, search = ''} = {}) {
-  const timers = new Map(), sockets = [], peers = [], chunks = [], urls = [];
+  const timers = new Map(), sockets = [], peers = [], chunks = [], urls = [], decoders = [];
   const tick = ms => {
     const found = Array.from(timers).filter(([,delay])=>delay===ms);
     for (const [fn] of found) { timers.delete(fn); fn(); }
@@ -37,7 +37,7 @@ function page({hash = '#' + token, search = ''} = {}) {
     close(){this.closed=true;}
   }
   class Decoder {
-    constructor(callbacks) { this.callbacks=callbacks; }
+    constructor(callbacks) { this.callbacks=callbacks; decoders.push(this); }
     configure(config) { this.config=config; }
     decode(chunk) {
       chunks.push({config:this.config,chunk});
@@ -64,7 +64,7 @@ function page({hash = '#' + token, search = ''} = {}) {
   };
   vm.runInNewContext(script,ctx);
   sockets[0]?.onopen();
-  return {ctx,window,nodes,sockets,peers,chunks,urls,tick};
+  return {ctx,window,nodes,sockets,peers,chunks,urls,tick,decoders};
 }
 
 test('missing token does not open a connection',()=>{
@@ -142,4 +142,163 @@ test('Annex B SPS and IDR initialize WS decoding; clicks account for letterbox b
   const before=socket.sent.length;
   nodes.desktop.onpointerdown({...ev,clientY:0});
   assert.equal(socket.sent.length,before);
+});
+
+async function videoSession(search = '') {
+  const tab = page({search});
+  const {nodes,sockets,peers} = tab;
+  await sockets[0].receive({ready:true});
+  const peer = peers[0];
+  const callbacks = new Map();
+  const sent = [];
+  peer.channel.send = raw => sent.push(JSON.parse(raw));
+  const v = nodes.stream;
+  Object.assign(v,{
+    videoWidth:1920, videoHeight:1080,
+    requestVideoFrameCallback(fn) { callbacks.set(1,fn); return 1; },
+    cancelVideoFrameCallback(id) { callbacks.delete(id); }
+  });
+  peer.ontrack({track:{kind:'video'},receiver:{}});
+  v.onloadeddata();
+  return {...tab,channel:peer.channel,sent,callbacks};
+}
+test('RTC keeps the last hover on congestion, flushing before clicks and preserving drags',async()=>{
+  const {nodes,channel,sent,window}=await videoSession('?stats=1');
+  const move=(x,buttons=0)=>nodes.desktop.onpointermove({clientX:x,clientY:0,buttons});
+  move(0);
+  assert.deepEqual(sent.shift(),{type:'move',x:0,y:0});
+  channel.bufferedAmount=50000;
+  move(100);move(1919);
+  assert.equal(sent.length,0);
+  assert.equal(window.__deskStats.coalescedMoves,1);
+  channel.bufferedAmount=0;
+  channel.onbufferedamountlow();
+  assert.deepEqual(sent.shift(),{type:'move',x:65535,y:0});
+  channel.bufferedAmount=50000;
+  move(23);move(0);
+  const ev={clientX:1919,clientY:0,button:0};
+  nodes.desktop.onpointerdown(ev);
+  move(1000,1);move(800,1);
+  nodes.desktop.onpointerup(ev);
+  assert.deepEqual(sent.map(x=>x.type),['move','button','move','move','button']);
+  assert.equal(sent[0].x,0);
+  assert.equal(sent[1].x,65535);
+  assert.equal(sent[4].down,false);
+  channel.bufferedAmount=0;
+  channel.onbufferedamountlow();
+  assert.equal(sent.length,5);
+});
+test('only ?stats=1 records WebRTC presentation timing and callbacks stop at disconnect',async()=>{
+  const unmeasured=await videoSession();
+  assert.equal(unmeasured.window.__deskStats,undefined);
+  assert.equal(unmeasured.callbacks.size,0);
+  const {callbacks,window,urls}=await videoSession('?never=retain&stats=1');
+  assert.deepEqual(urls,['/?stats=1']);
+  const sample=callbacks.get(1);
+  sample(12,{presentationTime:10,presentedFrames:2});
+  const stats=window.__deskStats;
+  assert.equal(stats.mode,'webrtc');
+  assert.equal(stats.gapMs,null);
+  assert.equal(stats.rtpTimestamp,null);
+  sample(28,{presentationTime:26,presentedFrames:3,rtpTimestamp:128,
+             receiveTime:21,processingDuration:0.002});
+  assert.equal(stats.samples,2);
+  assert.equal(stats.gapMs,16);
+  assert.equal(stats.receiveToPresentMs,5);
+  assert.equal(stats.decodeMs,2);
+  assert.equal(stats.rtpTimestamp,128);
+  assert.equal(stats.presentedFrames,3);
+  window.dispatchEvent(new Event('pagehide'));
+  sample(41,{presentationTime:40,presentedFrames:4});
+  assert.equal(stats.samples,2);
+  assert.equal(callbacks.size,0);
+  assert.equal(window.__deskStats,undefined);
+});
+const idr=[0,0,1,0x67,0x42,0xc0,0x28,0,0,1,0x68,3,0,0,1,0x65,3];
+const delta=[0,0,1,0x41,5];
+function packet(socket,data){return socket.onmessage({data:new Uint8Array(data).buffer});}
+test('WS replaces decode backlog with an available IDR and ignores retired decoder output',async()=>{
+  const {window,sockets,decoders,chunks,urls}=page({search:'?stats=1&mode=ws'});
+  const socket=sockets[0];
+  await packet(socket,idr);
+  assert.deepEqual(urls,['/?mode=ws&stats=1']);
+  decoders[0].decodeQueueSize=5;
+  await packet(socket,idr);
+  assert.equal(decoders[0].state,'closed');
+  assert.equal(decoders.length,2);
+  assert.equal(socket.sent.length,1);
+  assert.equal(chunks[1].chunk.type,'key');
+  decoders[0].callbacks.error();
+  let closed=false;
+  decoders[0].callbacks.output({close(){closed=true;}});
+  assert.equal(closed,true);
+  assert.equal(window.__deskStats.samples,2);
+  assert.equal(window.__deskStats.decoderResets,1);
+  await packet(socket,delta);
+  assert.equal(chunks.length,3);
+});
+test('WS retains 5–7 queued frames and requests a keyframe at 8 without dropping deltas',async()=>{
+  const {ctx,sockets,decoders,chunks,window}=page({search:'?mode=ws&stats=1'});
+  const socket=sockets[0];
+  ctx.performance={now:()=>1000};
+  await packet(socket,idr);
+  for (const n of [5,6,7]) {
+    decoders[0].decodeQueueSize=n;
+    await packet(socket,delta);
+  }
+  assert.equal(socket.sent.length,1);
+  assert.equal(chunks.length,4);
+  for (const n of [8,9,23]) {
+    decoders[0].decodeQueueSize=n;
+    await packet(socket,delta);
+  }
+  assert.equal(socket.sent.length,2);
+  assert.deepEqual(socket.sent.at(-1),{keyframe:true});
+  assert.equal(chunks.length,7);
+  assert.equal(window.__deskStats.decoderResets,0);
+  await packet(socket,idr);
+  assert.equal(window.__deskStats.decoderResets,1);
+  assert.equal(chunks.at(-1).chunk.type,'key');
+});
+test('WS caps queued frames at 24, retries a missing keyframe and resumes only at an IDR',async()=>{
+  const {ctx,sockets,decoders,chunks,tick,window}=page({search:'?mode=ws&stats=1'});
+  const socket=sockets[0];
+  let now=1000;
+  ctx.performance={now:()=>now};
+  await packet(socket,idr);
+  decoders[0].decodeQueueSize=24;
+  await packet(socket,delta);
+  assert.equal(decoders[0].state,'closed');
+  assert.equal(window.__deskStats.decoderResets,1);
+  assert.deepEqual(socket.sent.at(-1),{keyframe:true});
+  await packet(socket,delta);
+  assert.equal(chunks.length,1);
+  now+=750;
+  assert.equal(tick(750),1);
+  assert.equal(socket.sent.length,3);
+  await packet(socket,idr);
+  assert.equal(chunks.length,2);
+  assert.equal(tick(750),0);
+  decoders[1].decodeQueueSize=24;
+  await packet(socket,delta);
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(tick(750),0);
+});
+test('WS retries just the latest hover and cancels on disconnect',async()=>{
+  const {nodes,sockets,window,tick}=page({search:'?mode=ws'});
+  const socket=sockets[0];
+  await packet(socket,idr);
+  socket.bufferedAmount=3000;
+  const move=x=>nodes.desktop.onpointermove({clientX:x,clientY:0,buttons:0});
+  move(0);move(1919);
+  assert.equal(tick(16),1);
+  assert.equal(socket.sent.length,1);
+  socket.bufferedAmount=0;
+  assert.equal(tick(16),1);
+  assert.deepEqual(socket.sent.at(-1),{type:'move',x:65535,y:0});
+  socket.bufferedAmount=3000;
+  move(0);
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(tick(16),0);
+  assert.deepEqual(socket.sent.at(-1),{type:'release'});
 });

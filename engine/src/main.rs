@@ -3,12 +3,13 @@ mod input;
 mod rtc;
 
 use std::{
+    collections::VecDeque,
     net::Ipv4Addr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -249,41 +250,154 @@ impl Controls {
     }
 }
 
-async fn stream(ws: &mut WebSocket, options: &Options, peer: Option<&rtc::Peer>) -> Result<()> {
+// BloodDesk's MIT-licensed src/net.blood uses the excess over the best
+// observed RTT to detect queues. Here, use WS control frames to measure
+// transport progress. A terminating proxy may respond before the browser.
+const WS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_FLIGHT: u64 = 48;
+
+struct Flight {
+    fps: u32,
+    window: u64,
+    sent: u64,
+    acked: u64,
+    pending: VecDeque<(u64, Instant)>,
+    floor: Duration,
+    slow_samples: u8,
+    constrained: bool,
+    reductions: u64,
+}
+
+impl Flight {
+    fn new(fps: u32) -> Self {
+        Self {
+            fps,
+            window: 12,
+            sent: 0,
+            acked: 0,
+            pending: VecDeque::new(),
+            floor: Duration::MAX,
+            slow_samples: 0,
+            constrained: false,
+            reductions: 0,
+        }
+    }
+
+    fn available(&self) -> bool {
+        self.sent - self.acked < self.window
+    }
+
+    fn mark(&mut self, now: Instant) -> Option<Bytes> {
+        self.sent += 1;
+        if self.sent.is_multiple_of(2) && self.available() {
+            return None;
+        }
+        self.pending.push_back((self.sent, now));
+        Some(Bytes::copy_from_slice(&self.sent.to_be_bytes()))
+    }
+
+    fn stale(&self, now: Instant) -> bool {
+        self.pending
+            .front()
+            .is_some_and(|(_, start)| now.saturating_duration_since(*start) >= WS_TIMEOUT)
+    }
+
+    fn progress(&mut self, seq: u64, now: Instant) {
+        let Some(pos) = self.pending.iter().position(|&(n, _)| n == seq) else {
+            return;
+        };
+        let rtt = now.saturating_duration_since(self.pending[pos].1);
+        // A peer may answer only the latest ping. Its echo covers all
+        // previous video because the WS stream is ordered.
+        self.pending.drain(..=pos);
+        self.acked = seq;
+        self.floor = self.floor.min(rtt);
+        let extra = rtt - self.floor;
+        if extra > Duration::from_millis(40) {
+            self.slow_samples = (self.slow_samples + 1).min(3);
+            if self.slow_samples == 3 && !self.constrained {
+                self.reductions += 1;
+                self.constrained = true;
+            }
+        } else {
+            self.slow_samples = 0;
+            if extra < Duration::from_millis(20) {
+                self.constrained = false;
+            }
+        }
+        // Enough frames for one network round trip plus probe spacing and
+        // scheduling jitter. Hold back new captures while the queue drains.
+        let base = (self.floor.as_secs_f64() * f64::from(self.fps)).ceil() as u64;
+        let normal = base.saturating_add(3).clamp(4, MAX_FLIGHT);
+        self.window = if self.constrained {
+            (normal / 2).max(3)
+        } else {
+            normal
+        };
+    }
+}
+
+async fn stream(
+    ws: &mut WebSocket,
+    options: &Options,
+    mut peer: Option<&mut rtc::Peer>,
+) -> Result<()> {
     let (input, commands) = mpsc::channel(128);
     let controls = Arc::new(Controls {
         input,
         keyframe: Arc::new(AtomicBool::new(true)),
     });
     let ended = Arc::new(Notify::new());
-    if let Some(peer) = peer {
+    if let Some(peer) = peer.as_deref_mut() {
         peer.connect(ws, &controls, &ended).await?;
     }
 
-    let (frames, mut video) = mpsc::channel::<Bytes>(1);
+    let (frames, mut video) = mpsc::channel::<capture::Frame>(1);
     let stop = Arc::new(AtomicBool::new(false));
     let (fps, kbps) = (options.fps, options.bitrate);
     let cancel = stop.clone();
     let keyframe = controls.keyframe.clone();
-    let capture =
-        tokio::task::spawn_blocking(move || capture::run(fps, kbps, frames, cancel, keyframe));
-    let input_task = tokio::task::spawn_blocking(move || input::run(commands));
+    let urgent = Arc::new(AtomicBool::new(false));
+    let wake = urgent.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        capture::run(fps, kbps, frames, cancel, keyframe, wake)
+    });
+    let input_task = tokio::task::spawn_blocking(move || input::run(commands, urgent));
 
     let result = {
         let (mut writer, mut reader) = ws.split();
+        let via_ws = peer.is_none();
+        let (ack_tx, mut ack_rx) = mpsc::channel::<(u64, Instant)>(MAX_FLIGHT as usize);
+        let mut flight = Flight::new(fps);
         let send = async {
-            let mut ping = interval(Duration::from_secs(10));
+            let mut ping = interval(WS_TIMEOUT / 2);
             loop {
                 tokio::select! {
-                    next = video.recv() => {
-                        let data = next.context("capture stopped")?;
-                        if let Some(peer) = peer {
-                            peer.write(&data).await?;
+                    // One extra encoded frame may wait in the channel. Its
+                    // full slot stops capture before the next encode, so H.264
+                    // references are never discarded under backpressure.
+                    next = video.recv(), if !via_ws || flight.available() => {
+                        let frame = next.context("capture stopped")?;
+                        if let Some(peer) = peer.as_deref_mut() {
+                            peer.write(&frame).await?;
                         } else {
-                            writer.send(Message::Binary(data)).await?;
+                            timeout(WS_TIMEOUT, async {
+                                let marker = flight.mark(Instant::now());
+                                writer.send(Message::Binary(frame.data)).await?;
+                                if let Some(data) = marker {
+                                    writer.send(Message::Ping(data)).await?;
+                                }
+                                Ok::<_, axum::Error>(())
+                            }).await??;
                         }
                     }
-                    _ = ping.tick() => writer.send(Message::Ping(Bytes::new())).await?,
+                    Some((seq, now)) = ack_rx.recv(), if via_ws => flight.progress(seq, now),
+                    _ = ping.tick() => {
+                        ensure!(!flight.stale(Instant::now()), "video connection stalled");
+                        if flight.pending.is_empty() {
+                            timeout(WS_TIMEOUT, writer.send(Message::Ping(Bytes::new()))).await??;
+                        }
+                    },
                 }
             }
         };
@@ -291,6 +405,11 @@ async fn stream(ws: &mut WebSocket, options: &Options, peer: Option<&rtc::Peer>)
             while let Some(message) = timeout(Duration::from_secs(30), reader.next()).await? {
                 match message? {
                     Message::Close(_) => break,
+                    Message::Pong(data) if via_ws => {
+                        if let Ok(bytes) = data.as_ref().try_into() {
+                            let _ = ack_tx.try_send((u64::from_be_bytes(bytes), Instant::now()));
+                        }
+                    }
                     Message::Text(s) => controls.send(&s).await?,
                     Message::Binary(_) => bail!("unexpected binary input"),
                     _ => (),
@@ -298,12 +417,23 @@ async fn stream(ws: &mut WebSocket, options: &Options, peer: Option<&rtc::Peer>)
             }
             Ok(())
         };
-        tokio::select! {
+        let outcome = tokio::select! {
             result = send => result,
             result = receive => result,
             _ = ended.notified() => Ok(()),
             _ = controls.input.closed() => Err(anyhow::anyhow!("input stopped")),
+        };
+        if via_ws && std::env::var_os("DESK_STATS").is_some() {
+            eprintln!(
+                "WS sent={} acked={} window={} reductions={} min_rtt_ms={:?}",
+                flight.sent,
+                flight.acked,
+                flight.window,
+                flight.reductions,
+                (flight.acked > 0).then_some(flight.floor.as_millis())
+            );
         }
+        outcome
     };
     stop.store(true, Ordering::Relaxed);
     drop(video);
@@ -317,6 +447,57 @@ async fn stream(ws: &mut WebSocket, options: &Options, peer: Option<&rtc::Peer>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ws_window_accepts_only_known_cumulative_progress() {
+        let mut state = Flight::new(60);
+        let start = Instant::now();
+        assert_eq!(state.mark(start).unwrap().as_ref(), &1u64.to_be_bytes());
+        assert!(state.mark(start).is_none());
+        for seq in [0, 2, 3, u64::MAX] {
+            state.progress(seq, start);
+        }
+        assert_eq!(state.acked, 0);
+        while state.available() {
+            state.mark(start);
+        }
+        assert_eq!(state.sent, 12);
+        assert!(state.stale(start + WS_TIMEOUT));
+        state.progress(12, start + Duration::from_millis(100));
+        assert_eq!(state.window, 9);
+        assert!(state.available());
+        assert!(state.pending.is_empty());
+        assert!(!state.stale(start + WS_TIMEOUT));
+        state.progress(1, start + Duration::from_millis(110));
+        assert_eq!(state.acked, 12);
+    }
+
+    #[test]
+    fn ws_window_sheds_sustained_queues_but_recovers() {
+        fn sample(state: &mut Flight, millis: u64) {
+            let t = Instant::now();
+            while state.mark(t).is_none() {}
+            state.progress(state.sent, t + Duration::from_millis(millis));
+        }
+        let mut state = Flight::new(60);
+        for rtt in [200, 205, 200, 255, 260] {
+            sample(&mut state, rtt);
+        }
+        assert_eq!(state.window, 15);
+        sample(&mut state, 260);
+        assert_eq!(state.window, 7);
+        assert_eq!(state.reductions, 1);
+        sample(&mut state, 230);
+        assert_eq!(state.window, 7);
+        sample(&mut state, 210);
+        assert_eq!(state.window, 15);
+        sample(&mut state, 1);
+        assert_eq!(state.window, 4);
+
+        let mut very_slow = Flight::new(120);
+        sample(&mut very_slow, 2000);
+        assert_eq!(very_slow.window, MAX_FLIGHT);
+    }
 
     fn options(s: &str) -> Result<Options> {
         Options::parse(s.split_whitespace().map(str::to_owned))
