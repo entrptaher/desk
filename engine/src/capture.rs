@@ -150,7 +150,7 @@ fn followups(remaining: u8, changed: bool) -> u8 {
 }
 
 // Retry the initial IDR once while the viewer binds its track. Subsequent
-// recovery normally comes from PLI or x264's own active-frame key interval.
+// recovery comes from PLI, decoder requests or the safety interval.
 fn refresh_after(now: Instant, first: bool) -> Instant {
     now + if first { STARTUP_RETRY } else { SAFETY_REFRESH }
 }
@@ -218,12 +218,31 @@ impl Drop for Shared {
 
 unsafe extern "C" {
     fn desk_encoder_open(w: i32, h: i32, fps: i32, kbps: i32, threads: i32) -> *mut c_void;
-    fn desk_encoder_frame(enc: *mut c_void, bgrx: *const u8, idr: i32, data: *mut *const u8)
-    -> i32;
+    fn desk_encoder_frame(
+        enc: *mut c_void,
+        bgrx: *const u8,
+        idr: i32,
+        moving: i32,
+        data: *mut *const u8,
+    ) -> i32;
     fn desk_encoder_close(enc: *mut c_void);
 }
 
+// Wait for consecutive substantial updates before trading detail for motion.
+// Ignore tiny skip pictures on servers without XDamage. The first cached
+// follow-up restores still quality and subsequent ones refine the picture.
+const MOTION_STREAK: u8 = 3;
+
+fn update_streak(previous: u8, frame_bytes: usize, raw_bytes: usize, repeat: bool) -> u8 {
+    if repeat || frame_bytes < (raw_bytes / 16384).max(96) {
+        0
+    } else {
+        (previous + 1).min(MOTION_STREAK)
+    }
+}
+
 struct Encoder {
+    streak: u8,
     handle: NonNull<c_void>,
     size: usize,
 }
@@ -241,6 +260,7 @@ impl Encoder {
             desk_encoder_open(w.into(), h.into(), fps as i32, kbps as i32, threads as i32)
         };
         Ok(Self {
+            streak: 0,
             handle: NonNull::new(raw).context("cannot initialize x264")?,
             size,
         })
@@ -256,11 +276,21 @@ impl Encoder {
     // and must prevent mutations until this call returns.
     unsafe fn encode(&mut self, pixels: *const u8, idr: bool) -> Result<Bytes> {
         let mut data = std::ptr::null();
+        let repeat = pixels.is_null();
+        let moving = !repeat && self.streak == MOTION_STREAK;
         // SAFETY: the handle is live and uniquely borrowed. The caller
         // guarantees the pixel buffer, and data is an out-parameter.
-        let len =
-            unsafe { desk_encoder_frame(self.handle.as_ptr(), pixels, i32::from(idr), &mut data) };
+        let len = unsafe {
+            desk_encoder_frame(
+                self.handle.as_ptr(),
+                pixels,
+                i32::from(idr),
+                i32::from(moving),
+                &mut data,
+            )
+        };
         ensure!(len > 0 && !data.is_null(), "x264 failed to return a frame");
+        self.streak = update_streak(self.streak, len as usize, self.size, repeat);
         // SAFETY: x264 owns these contiguous bytes until the next encode.
         // Copy the compressed frame before releasing the mutable borrow.
         Ok(Bytes::copy_from_slice(unsafe {
@@ -647,6 +677,19 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn isolated_paints_and_repeats_keep_still_quality() {
+        let size = 1920 * 1080 * 4;
+        let mut count = 0;
+        for _ in 0..MOTION_STREAK {
+            assert!(count < MOTION_STREAK);
+            count = update_streak(count, 8000, size, false);
+        }
+        assert_eq!(count, MOTION_STREAK);
+        assert_eq!(update_streak(count, 8000, size, false), MOTION_STREAK);
+        assert_eq!(update_streak(count, 8000, size, true), 0);
+        assert_eq!(update_streak(count, 200, size, false), 0);
+    }
     #[test]
     fn changes_restart_a_bounded_tail_then_allow_idle() {
         let mut left = followups(0, true);

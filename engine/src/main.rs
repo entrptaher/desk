@@ -263,7 +263,7 @@ struct Flight {
     acked: u64,
     pending: VecDeque<(u64, Instant)>,
     floor: Duration,
-    slow_samples: u8,
+    slow_since: Option<Instant>,
     constrained: bool,
     reductions: u64,
 }
@@ -277,7 +277,7 @@ impl Flight {
             acked: 0,
             pending: VecDeque::new(),
             floor: Duration::MAX,
-            slow_samples: 0,
+            slow_since: None,
             constrained: false,
             reductions: 0,
         }
@@ -306,31 +306,36 @@ impl Flight {
         let Some(pos) = self.pending.iter().position(|&(n, _)| n == seq) else {
             return;
         };
-        let rtt = now.saturating_duration_since(self.pending[pos].1);
+        let sent_at = self.pending[pos].1;
+        let rtt = now.saturating_duration_since(sent_at);
+        let busy = self.sent - self.acked >= self.window.saturating_sub(2);
         // A peer may answer only the latest ping. Its echo covers all
         // previous video because the WS stream is ordered.
         self.pending.drain(..=pos);
         self.acked = seq;
         self.floor = self.floor.min(rtt);
         let extra = rtt - self.floor;
-        if extra > Duration::from_millis(40) {
-            self.slow_samples = (self.slow_samples + 1).min(3);
-            if self.slow_samples == 3 && !self.constrained {
+        // A single large repaint can delay a whole batch of pongs. Require
+        // pressure across probes sent at different times on a busy stream.
+        if busy && extra > Duration::from_millis(40) {
+            let since = *self.slow_since.get_or_insert(sent_at);
+            let sustained = (self.floor / 2).max(Duration::from_millis(50));
+            if !self.constrained && sent_at.saturating_duration_since(since) >= sustained {
                 self.reductions += 1;
                 self.constrained = true;
             }
         } else {
-            self.slow_samples = 0;
-            if extra < Duration::from_millis(20) {
+            self.slow_since = None;
+            if !busy || extra < Duration::from_millis(20) {
                 self.constrained = false;
             }
         }
-        // Enough frames for one network round trip plus probe spacing and
-        // scheduling jitter. Hold back new captures while the queue drains.
+        // Only trim the jitter margin. Halving the whole window can freeze
+        // input feedback for half a round trip even after the queue drains.
         let base = (self.floor.as_secs_f64() * f64::from(self.fps)).ceil() as u64;
         let normal = base.saturating_add(3).clamp(4, MAX_FLIGHT);
         self.window = if self.constrained {
-            (normal / 2).max(3)
+            (normal - 2).max(3)
         } else {
             normal
         };
@@ -382,9 +387,9 @@ async fn stream(
                             peer.write(&frame).await?;
                         } else {
                             timeout(WS_TIMEOUT, async {
-                                let marker = flight.mark(Instant::now());
                                 writer.send(Message::Binary(frame.data)).await?;
-                                if let Some(data) = marker {
+                                // Time the probe after the local write has completed.
+                                if let Some(data) = flight.mark(Instant::now()) {
                                     writer.send(Message::Ping(data)).await?;
                                 }
                                 Ok::<_, axum::Error>(())
@@ -473,29 +478,52 @@ mod tests {
     }
 
     #[test]
+    fn ws_window_ignores_sparse_edits_and_bunched_pongs() {
+        let mut state = Flight::new(60);
+        let start = Instant::now();
+        for (i, ms) in [324, 510, 490, 550, 562].into_iter().enumerate() {
+            let at = start + Duration::from_secs(i as u64);
+            while state.mark(at).is_none() {}
+            state.progress(state.sent, at + Duration::from_millis(ms));
+        }
+        assert_eq!(state.window, 23);
+        let at = start + Duration::from_secs(5);
+        for i in 0..23 {
+            state.mark(at + Duration::from_millis(16 * i));
+        }
+        for _ in 0..3 {
+            let seq = state.pending[0].0;
+            state.progress(seq, at + Duration::from_millis(500));
+        }
+        assert_eq!(state.window, 23);
+        assert_eq!(state.reductions, 0);
+    }
+
+    #[test]
     fn ws_window_sheds_sustained_queues_but_recovers() {
-        fn sample(state: &mut Flight, millis: u64) {
-            let t = Instant::now();
-            while state.mark(t).is_none() {}
-            state.progress(state.sent, t + Duration::from_millis(millis));
+        fn batch(state: &mut Flight, at: &mut Instant, ms: u64) {
+            while state.available() {
+                state.mark(*at);
+            }
+            *at += Duration::from_millis(ms);
+            state.progress(state.sent, *at);
         }
         let mut state = Flight::new(60);
-        for rtt in [200, 205, 200, 255, 260] {
-            sample(&mut state, rtt);
-        }
+        let mut at = Instant::now();
+        batch(&mut state, &mut at, 200);
+        batch(&mut state, &mut at, 255);
         assert_eq!(state.window, 15);
-        sample(&mut state, 260);
-        assert_eq!(state.window, 7);
+        batch(&mut state, &mut at, 260);
+        assert_eq!(state.window, 13);
         assert_eq!(state.reductions, 1);
-        sample(&mut state, 230);
-        assert_eq!(state.window, 7);
-        sample(&mut state, 210);
+        batch(&mut state, &mut at, 230);
+        assert_eq!(state.window, 13);
+        batch(&mut state, &mut at, 210);
         assert_eq!(state.window, 15);
-        sample(&mut state, 1);
+        batch(&mut state, &mut at, 1);
         assert_eq!(state.window, 4);
-
         let mut very_slow = Flight::new(120);
-        sample(&mut very_slow, 2000);
+        batch(&mut very_slow, &mut at, 2000);
         assert_eq!(very_slow.window, MAX_FLIGHT);
     }
 

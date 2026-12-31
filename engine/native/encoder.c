@@ -8,12 +8,15 @@ typedef struct {
     x264_t *codec;
     x264_picture_t picture;
     int width, height;
+    int moving;
     int64_t pts;
 } desk_encoder;
 
+enum { STILL_CRF = 15, MOTION_CRF = 22 };
+
 desk_encoder *desk_encoder_open(int width, int height, int fps, int kbps, int threads) {
     x264_param_t p;
-    if (x264_param_default_preset(&p, "ultrafast", "zerolatency") < 0) return NULL;
+    if (x264_param_default_preset(&p, "superfast", "zerolatency") < 0) return NULL;
     p.i_width = width;
     p.i_height = height;
     p.i_csp = X264_CSP_I420;
@@ -26,11 +29,16 @@ desk_encoder *desk_encoder_open(int width, int height, int fps, int kbps, int th
     p.i_bframe = 0;
     p.b_repeat_headers = 1;
     p.b_annexb = 1;
-    p.i_keyint_max = fps * 5;
+    // Window switches should not trigger full-screen IDRs. Decoders can
+    // request recovery immediately; the periodic safety refresh stays.
+    p.i_scenecut_threshold = 0;
+    p.i_keyint_max = X264_KEYINT_MAX_INFINITE;
     p.rc.i_rc_method = X264_RC_CRF;
-    p.rc.f_rf_constant = 15;
+    // Avoid variance-based AQ taking bits from high-contrast text.
+    p.rc.i_aq_mode = X264_AQ_NONE;
+    p.rc.f_rf_constant = STILL_CRF;
     p.rc.i_vbv_max_bitrate = kbps;
-    p.rc.i_vbv_buffer_size = kbps / 4;
+    p.rc.i_vbv_buffer_size = kbps * 3 / 20; // 150 ms of burst capacity
     p.i_log_level = X264_LOG_ERROR;
     if (x264_param_apply_profile(&p, "baseline") < 0) return NULL;
 
@@ -47,12 +55,21 @@ desk_encoder *desk_encoder_open(int width, int height, int fps, int kbps, int th
     return enc;
 }
 
-int desk_encoder_frame(desk_encoder *enc, const uint8_t *bgrx, int idr, const uint8_t **out) {
+int desk_encoder_frame(desk_encoder *enc, const uint8_t *bgrx, int idr, int moving, const uint8_t **out) {
     x264_image_t *im = &enc->picture.img;
     // libyuv calls the little-endian B,G,R,X byte order ARGB.
     // A repeat keeps the previous I420 input, but x264 still produces a
     // fresh predictive picture and advances its reference chain.
     if (!bgrx && (enc->pts == 0 || idr)) return -1;
+    // Change CRF only at a transition. Keep VBV active for every picture,
+    // including the cached pictures that refine a newly static desktop.
+    if (enc->moving != moving) {
+        x264_param_t p;
+        x264_encoder_parameters(enc->codec, &p);
+        p.rc.f_rf_constant = moving ? MOTION_CRF : STILL_CRF;
+        if (x264_encoder_reconfig(enc->codec, &p) < 0) return -1;
+        enc->moving = moving;
+    }
     if (bgrx && ARGBToI420(bgrx, enc->width * 4,
                    im->plane[0], im->i_stride[0],
                    im->plane[1], im->i_stride[1],
