@@ -1,6 +1,9 @@
 // Send H.264 directly from our encoder. Only the handshake uses the gateway.
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -240,29 +243,36 @@ impl Peer {
         // Keep only a weak reference. Closing signaling must release pressed
         // keys even if the remote browser never closes its data channel.
         let controls = Arc::downgrade(controls);
+        let input_seen = AtomicBool::new(false);
+        let hover_seen = AtomicBool::new(false);
         let ready = ready.clone();
         let ended = ended.clone();
         self.pc.on_data_channel(Box::new(move |channel| {
-            if channel.label() != "input"
-                || !channel.ordered()
+            let hover = channel.label() == "hover";
+            let seen = if hover { &hover_seen } else { &input_seen };
+            if !matches!(channel.label(), "input" | "hover")
+                || channel.ordered() == hover
                 || channel.max_packet_lifetime().is_some()
-                || channel.max_retransmits().is_some()
+                || channel.max_retransmits() != hover.then_some(0)
+                || seen.swap(true, Ordering::Relaxed)
             {
                 ended.notify_one();
                 return Box::pin(async {});
             }
-            let open = ready.clone();
-            let close = ended.clone();
+            if !hover {
+                let open = ready.clone();
+                let close = ended.clone();
+                channel.on_open(Box::new(move || {
+                    open.notify_one();
+                    Box::pin(async {})
+                }));
+                channel.on_close(Box::new(move || {
+                    close.notify_one();
+                    Box::pin(async {})
+                }));
+            }
             let failed = ended.clone();
             let input = controls.clone();
-            channel.on_open(Box::new(move || {
-                open.notify_one();
-                Box::pin(async {})
-            }));
-            channel.on_close(Box::new(move || {
-                close.notify_one();
-                Box::pin(async {})
-            }));
             channel.on_message(Box::new(move |msg| {
                 let input = input.clone();
                 let failed = failed.clone();
@@ -270,10 +280,14 @@ impl Peer {
                     let Some(controls) = input.upgrade() else {
                         return;
                     };
+                    if hover && !msg.is_string {
+                        controls.input.packed_hover(&msg.data);
+                        return;
+                    }
                     if msg.is_string
                         && msg.data.len() <= INPUT_LIMIT
                         && let Ok(text) = std::str::from_utf8(&msg.data)
-                        && controls.send(text).await.is_ok()
+                        && controls.send(text, hover).await.is_ok()
                     {
                         return;
                     }
@@ -284,13 +298,15 @@ impl Peer {
         }));
     }
 
-    pub(super) async fn write(&mut self, frame: &Frame) -> Result<()> {
-        for packet in self.packets.frame(&frame.data, frame.captured_at)? {
+    pub(super) async fn write(&mut self, frame: &Frame) -> Result<u32> {
+        let packets = self.packets.frame(&frame.data, frame.captured_at)?;
+        let timestamp = packets.first().context("empty RTP frame")?.header.timestamp;
+        for packet in packets {
             self.track
                 .write_rtp_with_extensions(&packet, &self.extensions)
                 .await?;
         }
-        Ok(())
+        Ok(timestamp)
     }
 }
 

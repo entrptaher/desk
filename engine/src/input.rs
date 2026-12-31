@@ -1,5 +1,6 @@
 //! XTEST input for one authenticated desktop session, on its own blocking thread.
 use anyhow::{Result, ensure};
+use bytes::Buf;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -7,8 +8,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Instant,
 };
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::{mpsc, watch};
 use x11rb::{
     CURRENT_TIME,
     connection::Connection,
@@ -22,7 +24,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Event {
     Move {
@@ -281,11 +283,161 @@ fn parse(raw: &str) -> Option<Event> {
     serde_json::from_str(raw).ok()
 }
 
-pub fn run(mut rx: Receiver<String>, urgent: Arc<AtomicBool>) -> Result<()> {
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Command {
+    seq: u64,
+    event: Event,
+    fence: Option<u64>,
+    #[serde(skip)]
+    received_us: Option<u64>,
+}
+
+pub struct Sender {
+    reliable: mpsc::Sender<Command>,
+    latest: watch::Sender<Option<Command>>,
+}
+
+pub struct Receiver {
+    reliable: mpsc::Receiver<Command>,
+    latest: watch::Receiver<Option<Command>>,
+    fence: Option<u64>,
+    last_hover: u64,
+}
+
+pub fn channel(capacity: usize) -> (Sender, Receiver) {
+    let (tx, rx) = mpsc::channel(capacity);
+    let (latest, updates) = watch::channel(None);
+    (
+        Sender {
+            reliable: tx,
+            latest,
+        },
+        Receiver {
+            reliable: rx,
+            latest: updates,
+            fence: Some(0),
+            last_hover: 0,
+        },
+    )
+}
+
+impl Sender {
+    // Only the unordered hover channel accepts this network-order layout.
+    pub fn packed_hover(&self, mut bytes: &[u8]) {
+        if bytes.len() != 12 {
+            return;
+        }
+        let seq = u64::from(bytes.get_u32());
+        let fence = u64::from(bytes.get_u32());
+        if fence >= seq {
+            return;
+        }
+        self.queue_hover(Command {
+            seq,
+            fence: Some(fence),
+            event: Event::Move {
+                x: bytes.get_u16(),
+                y: bytes.get_u16(),
+            },
+            received_us: crate::trace_enabled().then(|| crate::trace_us(Instant::now())),
+        });
+    }
+
+    fn queue_hover(&self, cmd: Command) {
+        self.latest.send_if_modified(|current| {
+            if current.as_ref().is_some_and(|old| old.seq >= cmd.seq) {
+                return false;
+            }
+            *current = Some(cmd);
+            true
+        });
+    }
+
+    pub async fn closed(&self) {
+        self.reliable.closed().await;
+    }
+
+    pub async fn send(&self, raw: &str, hover: bool) -> Result<()> {
+        let received_us = crate::trace_enabled().then(|| crate::trace_us(Instant::now()));
+        if raw.len() > 256 {
+            return Ok(());
+        }
+        let mut cmd = match serde_json::from_str::<Command>(raw) {
+            Ok(cmd) if cmd.seq > 0 && cmd.seq < (1 << 53) => cmd,
+            Err(_) if !hover => {
+                if let Some(event) = parse(raw) {
+                    self.reliable
+                        .send(Command {
+                            seq: 0,
+                            event,
+                            fence: None,
+                            received_us: None,
+                        })
+                        .await?;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        cmd.received_us = received_us;
+        if hover {
+            ensure!(
+                matches!(cmd.event, Event::Move { .. }) && cmd.fence.is_some_and(|f| f < cmd.seq),
+                "invalid hover"
+            );
+            self.queue_hover(cmd);
+        } else if cmd.fence.is_none() {
+            self.reliable.send(cmd).await?;
+        }
+        Ok(())
+    }
+}
+
+impl Receiver {
+    pub async fn recv(&mut self) -> Option<Command> {
+        loop {
+            // Keep a future hover until its reliable action arrives. A later
+            // action invalidates all older hovers, even if SCTP reordered them.
+            if self.reliable.is_empty()
+                && let Some(cmd) = self.latest.borrow_and_update().as_ref()
+                && cmd.fence == self.fence
+                && cmd.seq > self.last_hover
+            {
+                self.last_hover = cmd.seq;
+                return Some(cmd.clone());
+            }
+            tokio::select! {
+                biased;
+                cmd = self.reliable.recv() => {
+                    let cmd = cmd?;
+                    if cmd.seq != 0 && self.fence.is_some_and(|f| cmd.seq <= f) {
+                        continue;
+                    }
+                    // Legacy clients have no sequence and never send hovers.
+                    self.fence = (cmd.seq != 0).then_some(cmd.seq);
+                    return Some(cmd);
+                }
+                _ = self.latest.changed() => {}
+            }
+        }
+    }
+}
+
+pub fn run(mut rx: Receiver, urgent: Arc<AtomicBool>) -> Result<()> {
     let mut input = Input::new(urgent)?;
-    while let Some(raw) = rx.blocking_recv() {
-        if let Some(event) = parse(&raw) {
-            input.handle(event)?;
+    let runtime = tokio::runtime::Handle::current();
+    while let Some(cmd) = runtime.block_on(rx.recv()) {
+        if cmd.fence.is_some() && input.held.iter().any(|h| matches!(h, Held::Button(_))) {
+            continue;
+        }
+        input.handle(cmd.event)?;
+        if let Some(received) = cmd.received_us {
+            eprintln!(
+                "desk_trace input seq={} received_us={received} flushed_us={}",
+                cmd.seq,
+                crate::trace_us(Instant::now())
+            );
         }
     }
     input.release()
@@ -294,6 +446,97 @@ pub fn run(mut rx: Receiver<String>, urgent: Arc<AtomicBool>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hover(seq: u64, fence: u64) -> String {
+        format!(r#"{{"seq":{seq},"fence":{fence},"event":{{"type":"move","x":1,"y":2}}}}"#)
+    }
+
+    #[tokio::test]
+    async fn packed_hover_rejects_invalid_packets_and_shares_json_sequence() {
+        let (tx, mut rx) = channel(1);
+        tx.packed_hover(&[0; 12]);
+        tx.packed_hover(&[0, 0, 0, 7, 0, 0, 0, 7, 0, 0, 0, 0]);
+        tx.packed_hover(&[1; 11]);
+        tx.packed_hover(&[1; 13]);
+        assert!(tx.latest.borrow().is_none());
+        tx.packed_hover(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 2, 0x12, 0x34, 0xff, 0xff]);
+        assert!(futures_util::FutureExt::now_or_never(rx.recv()).is_none());
+        tx.send(r#"{"seq":2,"event":{"type":"release"}}"#, false)
+            .await
+            .unwrap();
+        tx.send(&hover(3, 2), true).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().seq, 2);
+        let packet = rx.recv().await.unwrap();
+        assert_eq!(packet.seq, u64::from(u32::MAX));
+        assert!(matches!(
+            packet.event,
+            Event::Move {
+                x: 0x1234,
+                y: 65535
+            }
+        ));
+        tx.send(&hover(1 << 32, 2), true).await.unwrap();
+        drop(tx);
+        assert_eq!(rx.recv().await.unwrap().seq, 1 << 32);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hover_coalesces_and_cannot_queue_ahead_of_buttons() {
+        let (tx, mut rx) = channel(1);
+        for seq in [2, 4, 1, 3] {
+            tx.send(&hover(seq, 0), true).await.unwrap();
+        }
+        assert_eq!(rx.recv().await.unwrap().seq, 4);
+        tx.send(&hover(5, 0), true).await.unwrap();
+        tx.send(
+            r#"{"seq":6,"event":{"type":"button","x":1,"y":2,"button":0,"down":true}}"#,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rx.recv().await.unwrap().seq, 6);
+        tx.send(&hover(3, 0), true).await.unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hover_waits_for_earlier_reliable_actions() {
+        let (tx, mut rx) = channel(4);
+        tx.send(&hover(6, 5), true).await.unwrap();
+        assert!(futures_util::FutureExt::now_or_never(rx.recv()).is_none());
+        for raw in [
+            r#"{"seq":1,"event":{"type":"key","code":"ControlLeft","down":true}}"#,
+            r#"{"seq":2,"event":{"type":"button","x":4,"y":5,"button":0,"down":true}}"#,
+            r#"{"seq":3,"event":{"type":"move","x":1,"y":2}}"#,
+            r#"{"seq":5,"event":{"type":"release"}}"#,
+        ] {
+            tx.send(raw, false).await.unwrap();
+        }
+        drop(tx);
+        for seq in [1, 2, 3, 5, 6] {
+            assert_eq!(rx.recv().await.unwrap().seq, seq);
+        }
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn hover_rejects_keys_release_and_bad_fences() {
+        let (tx, mut rx) = channel(1);
+        for raw in [
+            r#"{"seq":2,"fence":0,"event":{"type":"key","code":"KeyA","down":true}}"#,
+            r#"{"seq":2,"fence":0,"event":{"type":"release"}}"#,
+            r#"{"seq":2,"event":{"type":"move","x":1,"y":2}}"#,
+            &hover(2, 2),
+        ] {
+            assert!(tx.send(raw, true).await.is_err());
+        }
+        tx.send(r#"{"type":"release"}"#, true).await.unwrap();
+        tx.send(&hover(0, 0), true).await.unwrap();
+        drop(tx);
+        assert!(rx.recv().await.is_none());
+    }
 
     #[test]
     fn native_pixels_round_trip() {

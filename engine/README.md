@@ -46,6 +46,22 @@ Use an X server with XTEST and 24-bit little-endian TrueColor in 32-bit pixels. 
 
 Desk uses absolute frame deadlines and briefly re-encodes the last converted picture when XDamage reports no changes. These ideas come from [Airhand’s architecture notes](https://github.com/sqlpxc/airhand/blob/main/docs/architecture.md) ([MIT license](https://github.com/sqlpxc/airhand/blob/main/LICENSE)). Desk implements them independently. No Airhand source was copied. The linked [libx264](https://www.videolan.org/developers/x264.html) has separate licensing terms.
 
-Desk timestamps RTP at capture and requests zero playout delay when the browser negotiates that extension. Under load, the viewer keeps only the latest pending hover position. The adaptive WebSocket window uses transport pongs. A proxy can reply before the viewer sees a frame. Desk independently implements the queue-control idea from [MIT-licensed BloodDesk 3.4.5](https://github.com/Dafenxz0/blooddesk/blob/v3.4.5/src/net.blood#L3060-L3100). No BloodDesk code was copied.
+WebRTC keeps only the latest pending hover on an optional unordered channel without retransmissions. When both ends negotiate `packedHover`, the viewer sends a 12-byte binary payload per hover. It uses JSON otherwise or when the sequence number exceeds 32 bits. Clicks, drags, scrolls, keys and releases use reliable, ordered input. WebSocket keeps all input ordered.
+
+With XDamage, Desk can capture up to six changed frames early within 96 ms of a key, button or wheel event. Each capture can start at most 1.5 frame periods before its scheduled deadline.
+
+Desk timestamps RTP at capture and requests zero playout delay when the browser negotiates that extension. The adaptive WebSocket window uses transport pongs. A proxy can reply before the viewer sees a frame. Desk independently implements the queue-control idea from [MIT-licensed BloodDesk 3.4.5](https://github.com/Dafenxz0/blooddesk/blob/v3.4.5/src/net.blood#L3060-L3100). No BloodDesk code was copied.
+
+## Diagnostics
 
 Set `DESK_STATS=1` on the host for diagnostics. Add `?stats=1` before the link fragment to inspect `window.__deskStats` in the browser. Available fields depend on the browser and transport. These timings do not measure end-to-end input delay.
+
+The session trace excludes key values, pointer coordinates and frame contents.
+
+1. Run `DESK_TRACE=1 ./target/release/desk-rs --port 8844` on the host. Read the `desk_trace` lines on stderr.
+2. Open the link with `?stats=1` before `#` (or `?mode=ws&stats=1` for WebSocket).
+3. Inspect `window.__deskTrace.inputs` and `window.__deskTrace.frames` in the browser console before disconnecting.
+4. Match browser and host inputs by `seq`. Match host `frame` and `send` records by `capture_us`.
+5. Match sends to browser frames by `rtp` when available on WebRTC, or by `ordinal` on WebSocket.
+
+Host timestamps use microseconds. Browser timestamps use milliseconds on a separate clock. Calculate intervals only within one clock. Use an external screen recording to verify which frame first shows the response.

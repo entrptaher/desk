@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     net::Ipv4Addr,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -40,6 +40,19 @@ const USAGE: &str = "desk-rs [--port 0] [--origin https://host] [--fps 60] [--bi
                      Keep the entire URL private. Anyone with it can control your X11 desktop.";
 const SIGNAL_LIMIT: usize = 64 * 1024;
 const INPUT_LIMIT: usize = 2048;
+
+static TRACE: LazyLock<Option<Instant>> =
+    LazyLock::new(|| (std::env::var("DESK_TRACE").as_deref() == Ok("1")).then(Instant::now));
+
+fn trace_enabled() -> bool {
+    TRACE.is_some()
+}
+
+fn trace_us(at: Instant) -> u64 {
+    TRACE.map_or(0, |epoch| {
+        at.saturating_duration_since(epoch).as_micros() as u64
+    })
+}
 
 #[derive(Debug)]
 struct Options {
@@ -216,7 +229,11 @@ async fn session(server: Arc<Server>, mut ws: WebSocket) {
         let _ = ws.send(Message::text(r#"{"error":"busy"}"#)).await;
         return;
     };
-    if ws.send(Message::text(r#"{"ready":true}"#)).await.is_err() {
+    let pointer = mode == Mode::WebRtc;
+    let ready = serde_json::json!({
+        "ready": true, "pointer": pointer, "packedHover": pointer, "trace": trace_enabled()
+    });
+    if ws.send(Message::text(ready.to_string())).await.is_err() {
         return;
     }
     let result = match mode {
@@ -234,17 +251,17 @@ async fn session(server: Arc<Server>, mut ws: WebSocket) {
 }
 
 struct Controls {
-    input: mpsc::Sender<String>,
+    input: input::Sender,
     keyframe: Arc<AtomicBool>,
 }
 
 impl Controls {
-    async fn send(&self, raw: &str) -> Result<()> {
+    async fn send(&self, raw: &str, hover: bool) -> Result<()> {
         ensure!(raw.len() <= INPUT_LIMIT, "input too large");
-        if raw == r#"{"keyframe":true}"# {
+        if !hover && raw == r#"{"keyframe":true}"# {
             self.keyframe.store(true, Ordering::Relaxed);
         } else {
-            self.input.send(raw.to_owned()).await?;
+            self.input.send(raw, hover).await?;
         }
         Ok(())
     }
@@ -347,7 +364,7 @@ async fn stream(
     options: &Options,
     mut peer: Option<&mut rtc::Peer>,
 ) -> Result<()> {
-    let (input, commands) = mpsc::channel(128);
+    let (input, commands) = input::channel(128);
     let controls = Arc::new(Controls {
         input,
         keyframe: Arc::new(AtomicBool::new(true)),
@@ -375,6 +392,7 @@ async fn stream(
         let (ack_tx, mut ack_rx) = mpsc::channel::<(u64, Instant)>(MAX_FLIGHT as usize);
         let mut flight = Flight::new(fps);
         let send = async {
+            let mut ordinal = 0_u64;
             let mut ping = interval(WS_TIMEOUT / 2);
             loop {
                 tokio::select! {
@@ -383,17 +401,24 @@ async fn stream(
                     // references are never discarded under backpressure.
                     next = video.recv(), if !via_ws || flight.available() => {
                         let frame = next.context("capture stopped")?;
-                        if let Some(peer) = peer.as_deref_mut() {
-                            peer.write(&frame).await?;
+                        let start = trace_enabled().then(Instant::now);
+                        let (rtp, end) = if let Some(peer) = peer.as_deref_mut() {
+                            (peer.write(&frame).await?, Instant::now())
                         } else {
                             timeout(WS_TIMEOUT, async {
                                 writer.send(Message::Binary(frame.data)).await?;
                                 // Time the probe after the local write has completed.
-                                if let Some(data) = flight.mark(Instant::now()) {
+                                let end = Instant::now();
+                                if let Some(data) = flight.mark(end) {
                                     writer.send(Message::Ping(data)).await?;
                                 }
-                                Ok::<_, axum::Error>(())
-                            }).await??;
+                                Ok::<_, axum::Error>((0, end))
+                            }).await??
+                        };
+                        if let Some(start) = start {
+                            ordinal += 1;
+                            eprintln!("desk_trace send capture_us={} start_us={} end_us={} rtp={rtp} ordinal={ordinal}",
+                                trace_us(frame.captured_at), trace_us(start), trace_us(end));
                         }
                     }
                     Some((seq, now)) = ack_rx.recv(), if via_ws => flight.progress(seq, now),
@@ -415,7 +440,7 @@ async fn stream(
                             let _ = ack_tx.try_send((u64::from_be_bytes(bytes), Instant::now()));
                         }
                     }
-                    Message::Text(s) => controls.send(&s).await?,
+                    Message::Text(s) => controls.send(&s, false).await?,
                     Message::Binary(_) => bail!("unexpected binary input"),
                     _ => (),
                 }
@@ -614,22 +639,31 @@ mod tests {
 
     #[tokio::test]
     async fn input_release_survives_backpressure_and_disconnect() {
-        let (input, mut rx) = mpsc::channel(1);
+        let (input, mut rx) = input::channel(1);
         let controls = Arc::new(Controls {
             input,
             keyframe: Arc::new(AtomicBool::new(false)),
         });
         let weak = Arc::downgrade(&controls);
-        controls.send(r#"{"keyframe":true}"#).await.unwrap();
+        controls.send(r#"{"keyframe":true}"#, false).await.unwrap();
         assert!(controls.keyframe.load(Ordering::Relaxed));
-        assert!(controls.send(&"x".repeat(INPUT_LIMIT + 1)).await.is_err());
-        controls.send("key").await.unwrap();
-        let (next, release) = tokio::join!(rx.recv(), controls.send("release"));
-        assert_eq!(next.as_deref(), Some("key"));
+        assert!(
+            controls
+                .send(&"x".repeat(INPUT_LIMIT + 1), false)
+                .await
+                .is_err()
+        );
+        controls
+            .send(r#"{"type":"key","code":"KeyA","down":true}"#, false)
+            .await
+            .unwrap();
+        let (next, release) =
+            tokio::join!(rx.recv(), controls.send(r#"{"type":"release"}"#, false));
+        assert!(next.is_some());
         release.unwrap();
         drop(controls);
         assert!(weak.upgrade().is_none());
-        assert_eq!(rx.recv().await.as_deref(), Some("release"));
+        assert!(rx.recv().await.is_some());
         assert!(rx.recv().await.is_none());
     }
 }

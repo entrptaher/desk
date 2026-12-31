@@ -26,6 +26,11 @@ function page({hash = '#' + token, search = ''} = {}) {
     iceGatheringState = 'complete';
     constructor() { peers.push(this); }
     createDataChannel(label, options) {
+      if (label==='hover') {
+        this.hoverOptions=options;
+        const sent=[];
+        return this.hover={readyState:'open',sent,send:v=>sent.push(typeof v==='string'?JSON.parse(v):[...new Uint8Array(v)]),close(){this.readyState='closed';}};
+      }
       assert.equal(label,'input');
       assert.equal(options.ordered,true);
       return this.channel = {readyState:'open', close(){}, send:(v)=>this.last=JSON.parse(v)};
@@ -41,7 +46,7 @@ function page({hash = '#' + token, search = ''} = {}) {
     configure(config) { this.config=config; }
     decode(chunk) {
       chunks.push({config:this.config,chunk});
-      this.callbacks.output({displayWidth:1920,displayHeight:1080,close(){}});
+      this.callbacks.output({timestamp:chunk.timestamp,displayWidth:1920,displayHeight:1080,close(){}});
     }
     close(){this.state='closed';}
   }
@@ -144,10 +149,10 @@ test('Annex B SPS and IDR initialize WS decoding; clicks account for letterbox b
   assert.equal(socket.sent.length,before);
 });
 
-async function videoSession(search = '') {
+async function videoSession(search = '', flags = {}) {
   const tab = page({search});
   const {nodes,sockets,peers} = tab;
-  await sockets[0].receive({ready:true});
+  await sockets[0].receive({ready:true,...flags});
   const peer = peers[0];
   const callbacks = new Map();
   const sent = [];
@@ -301,4 +306,116 @@ test('WS retries just the latest hover and cancels on disconnect',async()=>{
   window.dispatchEvent(new Event('pagehide'));
   assert.equal(tick(16),0);
   assert.deepEqual(socket.sent.at(-1),{type:'release'});
+});
+
+test('only buttonless moves use hover, and reliable positions supersede pending hovers',async()=>{
+  const {nodes,sent,peers,window}=await videoSession('?stats=1',{pointer:true});
+  const {hover,hoverOptions}=peers[0];
+  assert.equal(hoverOptions.ordered,false);
+  assert.equal(hoverOptions.maxRetransmits,0);
+  assert.equal(window.__deskTrace,undefined);
+  const pos={clientX:0,clientY:0,button:0};
+  const move=(clientX,buttons=0)=>nodes.desktop.onpointermove({...pos,clientX,buttons});
+  move(0);
+  assert.deepEqual(hover.sent[0],{seq:1,fence:0,event:{type:'move',x:0,y:0}});
+  hover.bufferedAmount=4096;
+  move(10);move(100);
+  nodes.desktop.onpointerdown(pos);
+  move(500,1);
+  nodes.desktop.onpointerup(pos);
+  nodes.desktop.dispatchEvent(Object.assign(new Event('wheel'),{...pos,deltaX:0,deltaY:10}));
+  hover.bufferedAmount=0;
+  hover.onbufferedamountlow();
+  assert.equal(hover.sent.length,1);
+  assert.deepEqual(sent.map(m=>[m.seq,m.event.type]),[[2,'button'],[3,'move'],[4,'button'],[5,'wheel']]);
+  assert.ok(sent.every(m=>!('fence' in m)));
+  move(1919);
+  assert.deepEqual(hover.sent[1],{seq:6,fence:5,event:{type:'move',x:65535,y:0}});
+  window.dispatchEvent(Object.assign(new Event('keydown'),{code:'KeyA'}));
+  assert.deepEqual(sent.slice(-2).map(m=>[m.seq,m.event.type]),[[7,'move'],[8,'key']]);
+  assert.equal(sent[4].event.x,65535);
+  window.dispatchEvent(new Event('blur'));
+  assert.deepEqual(sent.at(-1),{seq:9,event:{type:'release'}});
+});
+test('packed hover sends 12 big-endian bytes and keeps drag and key order on reliable JSON',async()=>{
+  const {nodes,sent,peers,window}=await videoSession('?stats=1',{pointer:true,packedHover:true,trace:true});
+  const {hover}=peers[0];
+  const pos={clientX:1919,clientY:0,button:0};
+  const move=(buttons=0)=>nodes.desktop.onpointermove({...pos,buttons});
+  move();
+  assert.deepEqual(hover.sent[0],[0,0,0,1, 0,0,0,0, 255,255,0,0]);
+  nodes.desktop.onpointerdown(pos);
+  move(1);
+  nodes.desktop.onpointerup(pos);
+  hover.bufferedAmount=60;
+  move();
+  nodes.desktop.onpointermove({clientX:0,clientY:1079,buttons:0});
+  assert.equal(hover.sent.length,1);
+  hover.bufferedAmount=0;
+  hover.onbufferedamountlow();
+  assert.deepEqual(hover.sent[1],[0,0,0,5, 0,0,0,4, 0,0,255,255]);
+  window.dispatchEvent(Object.assign(new Event('keydown'),{code:'KeyA'}));
+  assert.deepEqual(sent.map(m=>[m.seq,m.event.type]),[[2,'button'],[3,'move'],[4,'button'],[6,'move'],[7,'key']]);
+  assert.equal(window.__deskTrace.inputs.length,7);
+  hover.send=()=>{throw Error('channel closing');};
+  move();
+  assert.deepEqual(sent.at(-1),{seq:8,event:{type:'move',x:65535,y:0}});
+});
+test('an unavailable hover channel falls back to sequenced reliable input',async()=>{
+  const {nodes,sent,peers,window}=await videoSession('',{pointer:true,trace:true});
+  const {hover}=peers[0];
+  assert.equal(window.__deskTrace,undefined);
+  const move=clientX=>nodes.desktop.onpointermove({clientX,clientY:0,buttons:0});
+  hover.readyState='connecting';
+  move(0);
+  hover.readyState='open';
+  hover.bufferedAmount=5000;
+  move(200);move(1919);
+  hover.readyState='closed';
+  hover.onclose();
+  assert.deepEqual(sent,[
+    {seq:1,event:{type:'move',x:0,y:0}},
+    {seq:2,event:{type:'move',x:65535,y:0}}
+  ]);
+  assert.equal(hover.sent.length,0);
+});
+test('RTC trace retains only timings and input kinds, bounds history and stops on close',async()=>{
+  const {callbacks,window,nodes,peers,ctx}=await videoSession('?stats=1',{pointer:true,trace:true});
+  const trace=window.__deskTrace, hover=peers[0].hover;
+  ctx.performance={now:()=>40};
+  hover.bufferedAmount=999;
+  nodes.desktop.onpointermove({clientX:120,clientY:200,buttons:0,timeStamp:20});
+  nodes.desktop.onpointermove({clientX:220,clientY:250,buttons:0,timeStamp:30});
+  window.dispatchEvent(Object.assign(new Event('keydown'),{code:'KeyS'}));
+  assert.equal(JSON.stringify(trace.inputs[0]),JSON.stringify({seq:1,at:30,sent:40,kind:'move'}));
+  assert.equal(trace.inputs[1].kind,'keydown');
+  assert.deepEqual(Object.keys(trace.inputs[1]).sort(),['at','kind','sent','seq']);
+  const frame=callbacks.get(1);
+  frame(99,{presentationTime:95,receiveTime:80,processingDuration:0.003,rtpTimestamp:123,presentedFrames:7});
+  assert.deepEqual({...trace.frames[0]},{ordinal:7,rtp:123,received:80,presented:95,decodeMs:3});
+  for(let i=1;i<=4096;i++) frame(100+i,{presentationTime:100+i,presentedFrames:i+7});
+  assert.equal(trace.frames.length,4096);
+  assert.equal(trace.frames[0].ordinal,8);
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(window.__deskTrace,undefined);
+  assert.equal(hover.readyState,'closed');
+  assert.equal(callbacks.size,0);
+});
+test('WS trace matches binary message ordinals across skipped frames and keeps recovery unwrapped',async()=>{
+  const {window,sockets,nodes,ctx}=page({search:'?mode=ws&stats=1'});
+  const socket=sockets[0];
+  ctx.performance={now:()=>17};
+  await socket.receive({ready:true,trace:true});
+  await packet(socket,delta);
+  assert.deepEqual(socket.sent.at(-1),{keyframe:true});
+  await packet(socket,idr);
+  await packet(socket,delta);
+  nodes.desktop.onpointerdown({clientX:0,clientY:0,button:0,timeStamp:16});
+  assert.deepEqual(socket.sent.at(-1),{seq:1,event:{type:'button',button:0,x:0,y:0,down:true}});
+  const {inputs,frames}=window.__deskTrace;
+  assert.deepEqual({...inputs[0]},{seq:1,at:16,sent:17,kind:'buttondown'});
+  assert.deepEqual({...frames[0]},{ordinal:2,received:17,presented:17,rtp:null,decodeMs:null});
+  assert.equal(frames[1].ordinal,3);
+  window.dispatchEvent(new Event('pagehide'));
+  assert.equal(window.__deskTrace,undefined);
 });

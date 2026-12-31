@@ -64,29 +64,68 @@ fn capture_wait(due: Instant, now: Instant, period: Duration, repaint: bool) -> 
 }
 
 // Input-triggered wake inspired by BloodDesk v3.4.5 (MIT), src/net.blood.
-// An input hint never creates damage. It only advances one real repaint.
-// Bound both the lead over the nominal clock and the gap after the last
-// capture. Repeated clicks cannot accumulate credit or bypass the FPS cap.
+// A single input may trigger several incremental paints before the full
+// update. Advance only real damage, never cached follow-ups. Retain each
+// nominal deadline: the lead never accumulates beyond 1.5 frame periods.
+const INPUT_WINDOW: Duration = Duration::from_millis(96);
+const INPUT_PAINTS: u8 = 6;
+const PAINT_GRACE: Duration = Duration::from_millis(6);
+
 struct InputWake {
     last: Instant,
     until: Instant,
+    paints: u8,
 }
 
 impl InputWake {
+    fn new(now: Instant) -> Self {
+        Self {
+            last: now,
+            until: now,
+            paints: 0,
+        }
+    }
+
+    fn hint(&mut self, now: Instant) {
+        self.until = now + INPUT_WINDOW;
+        self.paints = INPUT_PAINTS;
+    }
+
     fn wait(&self, due: Instant, now: Instant, period: Duration, repaint: bool) -> Duration {
-        if !repaint || now >= self.until {
+        if !repaint || self.paints == 0 || now >= self.until {
             return capture_wait(due, now, period, repaint);
         }
-        let gap = period / 4;
+        // Give subsequent paints time to coalesce into one capture.
+        let gap = if self.paints >= INPUT_PAINTS - 1 {
+            (period / 4).min(Duration::from_millis(2))
+        } else {
+            (period / 3).min(Duration::from_millis(6))
+        };
+        let lead = match INPUT_PAINTS - self.paints {
+            0 => period - gap,
+            1 => period + period / 4,
+            _ => period + period / 2,
+        };
         due.saturating_duration_since(now)
-            .saturating_sub(period - gap)
+            .saturating_sub(lead)
             .max((self.last + gap).saturating_duration_since(now))
+    }
+
+    // Do not start encoding the old picture while the application handles
+    // a click. The X11 poll wakes immediately if the real repaint arrives.
+    fn defer_repeat(&self, now: Instant) -> Duration {
+        if self.paints != INPUT_PAINTS {
+            return Duration::ZERO;
+        }
+        self.until
+            .saturating_duration_since(now)
+            .saturating_sub(INPUT_WINDOW - PAINT_GRACE)
     }
 
     fn captured(&mut self, at: Instant, dirty: bool) {
         self.last = at;
         if dirty {
-            self.until = at;
+            self.paints = self.paints.saturating_sub(1);
         }
     }
 }
@@ -378,10 +417,9 @@ pub fn run(
     let period = Duration::from_secs_f64(1. / fps as f64);
     let mut next = Instant::now();
     let mut refresh = next;
-    let mut wake = InputWake {
-        last: next,
-        until: next,
-    };
+    let mut wake = InputWake::new(next);
+    let trace = crate::trace_enabled();
+    let mut damage_us = 0;
     let mut first = true;
     let mut dirty = true;
     let mut remaining = 0;
@@ -390,7 +428,12 @@ pub fn run(
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
         while let Some(event) = conn.poll_for_event()? {
             match event {
-                Event::DamageNotify(_) => dirty = true,
+                Event::DamageNotify(_) => {
+                    if trace && damage_us == 0 {
+                        damage_us = crate::trace_us(Instant::now());
+                    }
+                    dirty = true;
+                }
                 Event::ConfigureNotify(ev) if ev.window == root => {
                     ensure!(
                         (ev.width, ev.height) == (w, h),
@@ -409,7 +452,7 @@ pub fn run(
             since = now;
         }
         if urgent.swap(false, Ordering::Relaxed) {
-            wake.until = now + Duration::from_millis(32);
+            wake.hint(now);
         }
         let wait = wake.wait(next, now, period, tracker.is_some() && dirty);
         if !wait.is_zero() {
@@ -425,7 +468,13 @@ pub fn run(
             continue;
         }
         if tracker.is_some() && !dirty && !keyframe.load(Ordering::Relaxed) {
-            let idle = idle_wait(next, now, period, remaining, refresh);
+            let mut idle = idle_wait(next, now, period, remaining, refresh);
+            if remaining > 0 {
+                idle = idle.max(
+                    wake.defer_repeat(now)
+                        .min(refresh.saturating_duration_since(now)),
+                );
+            }
             if !idle.is_zero() {
                 wait_for_change(&conn, idle)?;
                 continue;
@@ -442,6 +491,10 @@ pub fn run(
         };
         let idr = keyframe.swap(false, Ordering::Relaxed) || now >= refresh;
         let repeat = can_repeat(tracker.is_some(), remaining, dirty, idr);
+        // Once x264 consumes a picture, never discard its reference frame.
+        if repeat && urgent.load(Ordering::Relaxed) {
+            continue;
+        }
         if let Some(id) = tracker.filter(|_| !repeat) {
             // Clear before GetImage on this connection so any later change
             // creates another event, including changes while we encode.
@@ -449,6 +502,7 @@ pub fn run(
         }
         let format = ImageFormat::Z_PIXMAP;
         let captured_at = Instant::now();
+        let mut read_at = captured_at;
         let frame = if repeat {
             encoder.repeat()?
         } else if let Some(shm) = &shared {
@@ -459,8 +513,8 @@ pub fn run(
                 reply.depth == 24 && reply.size as usize == encoder.size,
                 "invalid MIT-SHM frame"
             );
-            if let Some(stats) = &mut timing {
-                stats.read += captured_at.elapsed();
+            if trace || timing.is_some() {
+                read_at = Instant::now();
             }
             // SAFETY: the reply completes the server write. The next
             // request using this segment happens after encode returns.
@@ -473,21 +527,36 @@ pub fn run(
                 reply.depth == 24 && reply.data.len() == encoder.size,
                 "invalid X11 frame"
             );
-            if let Some(stats) = &mut timing {
-                stats.read += captured_at.elapsed();
+            if trace || timing.is_some() {
+                read_at = Instant::now();
             }
             // SAFETY: checked the vector size and keep the reply alive.
             unsafe { encoder.encode(reply.data.as_ptr(), idr)? }
         };
-        if let Some(stats) = &mut timing {
-            stats.frames += 1;
-            stats.repeats += u32::from(repeat);
-            stats.total += captured_at.elapsed();
-        }
+        let encoded_at = (trace || timing.is_some()).then(Instant::now);
+        let bytes = frame.len();
         slot.send(Frame {
             data: frame,
             captured_at,
         });
+        if let Some(encoded_at) = encoded_at {
+            if let Some(stats) = &mut timing {
+                stats.frames += 1;
+                stats.repeats += u32::from(repeat);
+                stats.read += read_at - captured_at;
+                stats.total += encoded_at - captured_at;
+            }
+            if trace {
+                eprintln!(
+                    "desk_trace frame damage_us={damage_us} capture_us={} read_us={} encoded_us={} repeat={} bytes={bytes}",
+                    crate::trace_us(captured_at),
+                    crate::trace_us(read_at),
+                    crate::trace_us(encoded_at),
+                    u8::from(repeat),
+                );
+                damage_us = 0;
+            }
+        }
         wake.captured(captured_at, dirty);
         remaining = followups(remaining, dirty || idr);
         dirty = false;
@@ -588,37 +657,99 @@ mod tests {
     }
 
     #[test]
-    fn input_waits_for_real_damage_then_advances_only_one_repaint() {
+    fn input_advances_a_bounded_burst_and_preserves_the_frame_clock() {
         let now = Instant::now();
         let period = Duration::from_millis(16);
         let due = now + period;
-        let mut wake = InputWake {
-            last: now,
-            until: now + period * 2,
-        };
+        let mut wake = InputWake::new(now);
+        wake.hint(now);
         assert_eq!(wake.wait(due, now, period, false), period);
-        assert_eq!(wake.wait(due, now, period, true), period / 4);
-        let paint = now + Duration::from_millis(7);
-        assert!(wake.wait(due, paint, period, true).is_zero());
-        wake.captured(paint, true);
+        assert_eq!(wake.wait(due, now, period, true), Duration::from_millis(2));
+        let first = now + Duration::from_millis(7);
+        assert!(wake.wait(due, first, period, true).is_zero());
+        wake.captured(first, true);
+        let second = now + Duration::from_millis(12);
+        assert!(wake.wait(due + period, second, period, true).is_zero());
+        wake.captured(second, true);
+        let mut deadline = due + period * 2;
+        for (elapsed_ms, wait_ms) in [(19, 5), (34, 6), (52, 4), (74, 0)] {
+            let paint = now + Duration::from_millis(elapsed_ms);
+            let wait = wake.wait(deadline, paint, period, true);
+            assert_eq!(wait, Duration::from_millis(wait_ms));
+            assert_eq!(
+                wake.wait(deadline, paint, period, false),
+                capture_wait(deadline, paint, period, false)
+            );
+            wake.captured(paint + wait, true);
+            deadline = next_frame(deadline, paint + wait, period);
+        }
+        assert_eq!(deadline, now + period * 7);
         assert_eq!(
-            wake.wait(due + period, paint, period, true),
-            capture_wait(due + period, paint, period, true)
+            wake.wait(deadline, wake.last, period, true),
+            capture_wait(deadline, wake.last, period, true)
         );
+    }
+
+    #[test]
+    fn incremental_redraw_after_idle_preempts_later_deadlines() {
+        let now = Instant::now();
+        let period = Duration::from_nanos(16_666_667);
+        let mut wake = InputWake::new(now - period);
+        let mut due = now;
+        wake.hint(now);
+        for ms in [0, 10, 17, 36, 55, 81] {
+            let paint = now + Duration::from_millis(ms);
+            assert!(wake.wait(due, paint, period, true).is_zero());
+            wake.captured(paint, true);
+            due = next_frame(due, paint, period);
+        }
+    }
+
+    #[test]
+    fn successive_paints_are_spaced_and_cannot_build_up_credit() {
+        let now = Instant::now();
+        let period = Duration::from_nanos(16_666_667);
+        let mut due = now + period;
+        let mut wake = InputWake::new(now);
+        for i in 0..600 {
+            if i % u32::from(INPUT_PAINTS) == 0 {
+                wake.hint(wake.last);
+            }
+            let wait = wake.wait(due, wake.last, period, true);
+            if wake.paints < INPUT_PAINTS - 1 {
+                assert!(wait >= period / 3);
+            }
+            let at = wake.last + wait;
+            assert!(due.saturating_duration_since(at) <= period + period / 2);
+            wake.captured(at, true);
+            due = next_frame(due, at, period);
+        }
+        assert_eq!(due, now + 601 * period);
+    }
+
+    #[test]
+    fn repeats_yield_to_input_until_damage_or_short_timeout() {
+        let now = Instant::now();
+        let mut wake = InputWake::new(now);
+        assert!(wake.defer_repeat(now).is_zero());
+        wake.hint(now);
+        assert_eq!(wake.defer_repeat(now), PAINT_GRACE);
+        assert!(wake.defer_repeat(now + PAINT_GRACE).is_zero());
+        wake.hint(now);
+        wake.captured(now + Duration::from_millis(1), true);
+        assert!(wake.defer_repeat(now + Duration::from_millis(2)).is_zero());
     }
 
     #[test]
     fn delayed_damage_keeps_hint_across_repeat_but_expired_hint_does_nothing() {
         let now = Instant::now();
         let period = Duration::from_millis(16);
-        let mut wake = InputWake {
-            last: now,
-            until: now + period * 2,
-        };
+        let mut wake = InputWake::new(now);
+        wake.hint(now);
         wake.captured(now + period, false);
         let paint = now + period + Duration::from_millis(6);
         assert!(wake.wait(now + period * 2, paint, period, true).is_zero());
-        let expired = now + period * 2;
+        let expired = now + INPUT_WINDOW;
         assert_eq!(
             wake.wait(expired + period, expired, period, true),
             capture_wait(expired + period, expired, period, true)
@@ -630,20 +761,19 @@ mod tests {
         let now = Instant::now();
         let period = Duration::from_millis(16);
         let mut due = now + period;
-        let mut wake = InputWake {
-            last: now,
-            until: now,
-        };
-        for _ in 0..600 {
-            wake.until = wake.last + period * 2;
+        let mut wake = InputWake::new(now);
+        for i in 0..600 {
+            if i % 2 == 0 {
+                wake.hint(wake.last);
+            }
             let wait = wake.wait(due, wake.last, period, true);
-            assert!(wait >= period / 4);
+            assert!(wait >= Duration::from_millis(2));
             let at = wake.last + wait;
             wake.captured(at, true);
             due = next_frame(due, at, period);
         }
         assert_eq!(due, now + period * 601);
-        assert!(wake.last >= now + period * 599);
+        assert!(wake.last >= now + period * 598);
     }
 
     #[test]

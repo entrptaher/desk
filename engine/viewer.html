@@ -105,36 +105,81 @@
     stats.receiveToPresentMs = frame.receiveTime == null ? null : time - frame.receiveTime;
   }
 
-  // Retain one pending hover under pressure. Send it before any ordered input,
-  // including the first drag event. Do not delay ordinary uncongested moves.
+  function record(list, item) {
+    if (list.length === 4096) list.shift();
+    list.push(item);
+  }
+  function sendInput(s, event, at, lossy = false) {
+    const ordered = s.rtc ? s.channel : s.socket;
+    if (!s.sequence) return ordered.send(JSON.stringify(event));
+    const seq = s.sequence++;
+    const sent = s.trace && performance.now();
+    if (lossy) {
+      try {
+        if (s.packedHover && seq <= 0xffffffff) {
+          // Network byte order. The fence always precedes seq. Switch back
+          // to JSON before the 32-bit fields would wrap.
+          const packet = new DataView(new ArrayBuffer(12));
+          packet.setUint32(0,seq);
+          packet.setUint32(4,s.fence);
+          packet.setUint16(8,event.x);
+          packet.setUint16(10,event.y);
+          s.pointer.send(packet.buffer);
+        } else {
+          s.pointer.send(JSON.stringify({seq, fence:s.fence, event}));
+        }
+      } catch {
+        // A closing or full optional channel must not disable input.
+        lossy = false;
+      }
+    }
+    if (lossy) s.latest = {event,at};
+    else {
+      ordered.send(JSON.stringify({seq,event}));
+      s.fence = seq;
+      s.latest = null;
+    }
+    if (s.trace) {
+      const kind = event.type + (event.down == null ? '' : event.down ? 'down' : 'up');
+      record(s.trace.inputs, {seq,at,sent,kind});
+    }
+  }
+  // Under pressure retain just the newest hover. Never delay clicks or drags.
   const hoverLimit = 256;
   function flushHover(s) {
     if (session !== s || !s.hover) return;
-    const move = s.hover;
+    const {event,at} = s.hover;
     s.hover = null;
-    input(move, true);
+    input(event, true, at);
   }
-  function input(event, hover = false) {
+  function input(event, hover = false, at) {
     const s = session;
     if (!s?.live) return;
-    const link = s.rtc ? s.channel : s.socket;
-    if (s.rtc ? link.readyState !== 'open' : link.readyState !== WebSocket.OPEN) return;
+    if (s.rtc ? s.channel.readyState !== 'open' : s.socket.readyState !== WebSocket.OPEN) return;
+    if (s.trace && at == null) at = performance.now();
+    const lossy = hover && s.pointer?.readyState === 'open';
+    const link = lossy ? s.pointer : s.rtc ? s.channel : s.socket;
     if (s.hover && hover && s.stats) s.stats.coalescedMoves++;
-    if (hover && link.bufferedAmount > hoverLimit) {
-      s.hover = event;
+    if (hover && link.bufferedAmount > (lossy ? link.bufferedAmountLowThreshold : hoverLimit)) {
+      s.hover = {event,at};
       // Only RTC has bufferedamountlow. Poll WebSocket while a move is pending.
       if (!s.rtc && !s.poll) s.poll = setTimeout(() => { s.poll = null; flushHover(s); }, 16);
       return;
     }
+    // On separate channels a key can overtake a hover. Fence its position
+    // reliably. Clicks, drags and wheel already carry the current position.
+    const pending = s.hover || s.latest;
+    if (!hover && pending && (!s.pointer || event.x == null)) {
+      sendInput(s, pending.event, pending.at);
+    }
     if (s.hover) {
-      if (!hover) link.send(JSON.stringify(s.hover));
       s.hover = null;
       clearTimeout(s.poll);
       s.poll = null;
     }
-    link.send(JSON.stringify(event));
+    sendInput(s,event,at,lossy);
   }
-  function release() { input({type:'release'}); }
+  function release(e) { input({type:'release'},false,e?.timeStamp); }
   function stop() {
     const s = session;
     if (!s) return;
@@ -142,12 +187,14 @@
     session = null;
     window.__deskMode = null;
     if (s.stats) delete window.__deskStats;
+    if (s.trace) delete window.__deskTrace;
     if (s.frameId != null) video.cancelVideoFrameCallback?.(s.frameId);
     clearTimeout(s.poll);
     clearTimeout(s.recovery);
     clearTimeout(s.timeout);
     clearTimeout(s.disconnect);
     clearTimeout(hideTimer);
+    s.pointer?.close();
     s.channel?.close();
     s.peer?.close();
     if (s.decoder && s.decoder.state !== 'closed') s.decoder.close();
@@ -202,6 +249,14 @@
     channel.onbufferedamountlow = () => flushHover(s);
     channel.onopen = () => connected(s);
     channel.onclose = () => failed(s, 'Input channel closed.', true);
+    if (s.usePointer) {
+      try {
+        const pointer = s.pointer = peer.createDataChannel('hover', {ordered:false,maxRetransmits:0});
+        // Limit the backlog to about four pending positions in either format.
+        pointer.bufferedAmountLowThreshold = s.packedHover ? 4 * 12 : hoverLimit;
+        pointer.onopen = pointer.onbufferedamountlow = pointer.onclose = () => flushHover(s);
+      } catch {} // Keep using ordered input if an extra channel is unavailable.
+    }
     peer.onconnectionstatechange = () => {
       clearTimeout(s.disconnect);
       if (peer.connectionState === 'failed') failed(s, 'WebRTC connection failed.', true);
@@ -225,6 +280,10 @@
         const onFrame = (_, frame) => {
           if (session !== s) return;
           sample(s.stats, frame.presentationTime, frame);
+          if (s.trace) record(s.trace.frames, {
+            rtp:s.stats.rtpTimestamp, received:frame.receiveTime ?? null, presented:frame.presentationTime,
+            decodeMs:s.stats.decodeMs, ordinal:frame.presentedFrames
+          });
           s.frameId = video.requestVideoFrameCallback(onFrame);
         };
         s.frameId = video.requestVideoFrameCallback(onFrame);
@@ -257,6 +316,7 @@
     }
   }
   function decode(s, data) {
+    const receipt = s.trace && {ordinal:++s.ordinal,received:performance.now()};
     const unit = accessUnit(new Uint8Array(data));
     if (!unit) return;
     // An ordinary burst should drain without breaking the prediction chain.
@@ -267,6 +327,7 @@
     if (queued >= 24 || (queued >= 2 && refresh)) {
       s.decoder.close();
       s.decoder = null;
+      s.receipts?.clear();
       if (s.stats) s.stats.decoderResets++;
     } else if (queued >= 8) {
       requestKeyframe(s);
@@ -284,7 +345,15 @@
               canvas.width = frame.displayWidth; canvas.height = frame.displayHeight;
             }
             ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
-            if (s.stats) sample(s.stats, performance.now());
+            if (s.stats) {
+              const presented = performance.now();
+              sample(s.stats, presented);
+              if (s.trace) {
+                const entry = s.receipts.get(frame.timestamp);
+                s.receipts.delete(frame.timestamp);
+                if (entry) record(s.trace.frames, {...entry,rtp:null,presented,decodeMs:null});
+              }
+            }
             canvas.hidden = false;
             s.picture = true;
             connected(s);
@@ -296,9 +365,14 @@
       });
       s.decoder.configure({codec:unit.codec, optimizeForLatency:true, hardwareAcceleration:'no-preference'});
     }
-    s.decoder.decode(new EncodedVideoChunk({
-      type:unit.key ? 'key' : 'delta', data, timestamp:Math.round(performance.now()*1000)
-    }));
+    let timestamp = Math.round(performance.now()*1000);
+    if (receipt) {
+      // Keep WebCodecs timestamps unique even with coarse browser clocks.
+      timestamp = s.lastPts = Math.max(timestamp, s.lastPts + 1);
+      if (s.receipts.size >= 64) s.receipts.delete(s.receipts.keys().next().value);
+      s.receipts.set(timestamp,receipt);
+    }
+    s.decoder.decode(new EncodedVideoChunk({type:unit.key ? 'key' : 'delta', data, timestamp}));
   }
 
   function connect(rtc) {
@@ -333,7 +407,22 @@
         }
         const msg = JSON.parse(e.data);
         if (msg.error) failed(s, String(msg.error), !!s.peer);
-        else if (msg.ready && rtc) await offer(s);
+        else if (msg.ready) {
+          s.usePointer = rtc && msg.pointer === true;
+          s.packedHover = s.usePointer && msg.packedHover === true;
+          if (s.usePointer || msg.trace === true) {
+            s.sequence = 1;
+            s.fence = 0;
+          }
+          if (measure && msg.trace === true) {
+            s.trace = window.__deskTrace = {inputs:[],frames:[]};
+            if (!rtc) {
+              s.receipts = new Map();
+              s.ordinal = s.lastPts = 0;
+            }
+          }
+          if (rtc) await offer(s);
+        }
         else if (msg.answer && rtc) await s.peer.setRemoteDescription(msg.answer);
       } catch { failed(s, 'Video setup failed.', true); }
     };
@@ -356,7 +445,7 @@
   }
   desktop.onpointermove = e => {
     const pos = point(e, e.buttons !== 0);
-    if (pos) input({type:'move', ...pos}, e.buttons === 0);
+    if (pos) input({type:'move', ...pos}, e.buttons === 0, e.timeStamp);
   };
   function button(e, down) {
     const pos = point(e, !down);
@@ -365,7 +454,7 @@
       desktop.focus();
       desktop.setPointerCapture(e.pointerId);
     }
-    input({type:'button', ...pos, button:e.button, down});
+    input({type:'button', ...pos, button:e.button, down}, false, e.timeStamp);
   }
   desktop.onpointerdown = e => button(e, true);
   desktop.onpointerup = e => button(e, false);
@@ -376,13 +465,13 @@
     if (!pos) return;
     e.preventDefault();
     const steps = v => Math.sign(v)*Math.min(5, Math.ceil(Math.abs(v)/(e.deltaMode ? 3 : 100)));
-    input({type:'wheel', ...pos, dx:steps(e.deltaX), dy:steps(e.deltaY)});
+    input({type:'wheel', ...pos, dx:steps(e.deltaX), dy:steps(e.deltaY)}, false, e.timeStamp);
   }, {passive:false});
   function key(e) {
     if (!session?.live || nav.contains(e.target)) return;
     if (!e.code || e.isComposing) return;
     e.preventDefault();
-    if (!e.repeat) input({type:'key',code:e.code,down:e.type === 'keydown'});
+    if (!e.repeat) input({type:'key',code:e.code,down:e.type === 'keydown'}, false, e.timeStamp);
   }
   window.addEventListener('keydown', key);
   window.addEventListener('keyup', key);
