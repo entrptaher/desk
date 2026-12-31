@@ -1,0 +1,15 @@
+session,channel,state,messages,bytes
+rA,input,open,88,444
+rA,pointer,open,1956,35753
+rB,input,open,88,444
+rB,pointer,open,1956,35756
+cA,input,open,1097,38790
+cB,input,open,1099,38860
+fA,input,open,160,9402
+fA,hover,open,1016,69169
+fB,input,open,160,9426
+fB,hover,open,1017,69491
+fTraceC,input,open,160,9404
+fTraceC,hover,open,1021,12252
+fD,input,open,160,9404
+fD,hover,open,1019,12228

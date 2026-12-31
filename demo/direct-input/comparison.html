@@ -1,0 +1,31 @@
+<!doctype html><meta name="viewport" content="width=device-width"><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{font:14px/1.45 var(--font-sans,system-ui);color:var(--foreground,#182432);margin:0;font-variant-numeric:tabular-nums}
+header,nav{display:flex;align-items:center;flex-wrap:wrap;gap:6px}header{justify-content:space-between}header strong{font-size:16px}button{color:inherit;font:inherit;padding:4px 11px;cursor:pointer;border:1px solid var(--border,#bcc5cf);border-radius:20px;background:none}button[aria-pressed=true]{background:var(--foreground,#132634);color:var(--background,#fff);border-color:transparent}
+#grid{display:grid;grid-template-columns:1fr 1fr;gap:0 28px}
+article{min-width:0}h3{font-size:14px;font-weight:620;margin:18px 0 7px}
+.row{display:grid;grid-template-columns:91px 1fr 72px;align-items:center;gap:6px;min-height:29px}
+.track{height:8px;background:var(--secondary,#edf1f4);border-radius:10px;overflow:hidden}.bar{height:100%;background:#8b9bb0}.f{background:#1ca98c}.f{background:#9a89be}.x{background:#1ca98c}.r{background:#d6983a}
+.row span:last-child{text-align:right}.note{color:var(--muted-foreground,#637381);font-size:13px;margin:14px 0 0}.em{font-weight:610}
+@media(max-width:570px){#grid{grid-template-columns:1fr}.row{min-height:24px}body,button{font-size:13px}}
+</style>
+<header><strong>Desk vs. Selkies · 1080p WebRTC</strong><nav><button data-m="max">Slowest</button><button data-m="p95">P95</button><button data-m="median">Median</button></nav></header>
+<div id="grid"></div><div class="note">Same viewer and direct route. The revised build ran last. Each client handled 72 file actions, 80 keypresses during motion and 80 with pointer movement. Memory is host RSS during a separate motion test. Shorter bars are better. The first test also had an incomplete sequence with a 900 ms selection and a missing response. The bars use complete trials.</div>
+<script>
+const rows=[{"code": "r", "client": "Selkies", "desktop_median": "131.81", "desktop_p95": "174.18", "desktop_max": "191.88", "motion_median": "159.0", "motion_p95": "168.59", "motion_max": "265.97", "mixed_median": "152.27", "mixed_p95": "169.1", "mixed_max": "173.83", "all_median": "151.7", "all_p95": "170.74", "all_max": "265.97", "rtt_ms": "109.75", "motion_fps": "59.75", "source_fps": "60.0", "heavy_fps": "58.715", "motion_MB": "7.428", "motion_RSS": "142.36", "desktop_RSS": "142.23", "icon_MAE": "0.76", "peak_RSS": "144.91", "mix_input_KB": "36.199"}, {"code": "c", "client": "Pushed", "desktop_median": "129.45", "desktop_p95": "170.51", "desktop_max": "195.62", "motion_median": "155.42", "motion_p95": "169.26", "motion_max": "275.51", "mixed_median": "153.56", "mixed_p95": "165.43", "mixed_max": "177.47", "all_median": "150.46", "all_p95": "169.82", "all_max": "275.51", "rtt_ms": "109.75", "motion_fps": "59.625", "source_fps": "60.0", "heavy_fps": "59.535", "motion_MB": "5.64", "motion_RSS": "70.305", "desktop_RSS": "70.18", "icon_MAE": "1.159", "peak_RSS": "70.34", "mix_input_KB": "38.825"}, {"code": "f", "client": "First test", "desktop_median": "131.26", "desktop_p95": "172.66", "desktop_max": "211.41", "motion_median": "158.41", "motion_p95": "170.54", "motion_max": "173.63", "mixed_median": "156.6", "mixed_p95": "168.19", "mixed_max": "188.09", "all_median": "154.1", "all_p95": "170.71", "all_max": "211.41", "rtt_ms": "110.25", "motion_fps": "60.0", "source_fps": "60.0", "heavy_fps": "59.93", "motion_MB": "5.654", "motion_RSS": "70.16", "desktop_RSS": "70.1", "icon_MAE": "1.159", "peak_RSS": "70.59", "mix_input_KB": "78.744"}, {"code": "x", "client": "Revised", "desktop_median": "130.09", "desktop_p95": "168.04", "desktop_max": "185.45", "motion_median": "157.0", "motion_p95": "169.33", "motion_max": "173.98", "mixed_median": "153.18", "mixed_p95": "163.55", "mixed_max": "170.5", "all_median": "151.77", "all_p95": "168.04", "all_max": "185.45", "rtt_ms": "109.5", "motion_fps": "56.625", "source_fps": "57.125", "heavy_fps": "60.0", "motion_MB": "5.686", "motion_RSS": "69.88", "desktop_RSS": "70.415", "icon_MAE": "1.159", "peak_RSS": "70.54", "mix_input_KB": "21.644"}];
+function draw(m){
+ const grid=document.querySelector('#grid');grid.replaceChildren()
+ document.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',m===b.dataset.m))
+ const def=[['File manager','desktop_'+m,'ms'],['Keys during motion','motion_'+m,'ms'],['Keys with pointer movement','mixed_'+m,'ms'],['Host memory','motion_RSS','MiB']]
+ const scale=Math.max(...rows.flatMap(r=>def.slice(0,3).map(d=>+r[d[1]])))
+ for(const [title,k,u] of def){
+ const card=document.createElement('article');card.innerHTML='<h3>'+title+'</h3>'
+ const values=rows.map(r=>+r[k]),max=u==='ms'?scale:Math.max(...values)
+ for(let r of rows){
+ let v=+r[k];card.innerHTML+='<div class="row '+(v===Math.min(...values)?'em':'')+'"><span>'+r.client+'</span><div class="track"><div class="bar '+r.code+'" style="width:'+(v*100/max)+'%"></div></div><span>'+(Math.round(v*10)/10).toFixed(1)+' '+u+'</span></div>'
+ }
+ grid.append(card)
+ }
+}
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>draw(b.dataset.m));draw('max')
+</script>
